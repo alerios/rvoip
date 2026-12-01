@@ -675,6 +675,7 @@ fn observe_symmetric_rtp(
     rx_hot: Option<&mut RxHot>,
     bell: u64,
     generation: &AtomicU64,
+    retired: &ArcSwapOption<SocketAddr>,
     learner: &mut SymmetricRtpLearner,
     observed_generation: &mut u64,
     source: SocketAddr,
@@ -683,11 +684,11 @@ fn observe_symmetric_rtp(
     now: Instant,
 ) -> RxHotVerdict {
     if let Some(hot) = rx_hot {
-        return hot.observe(bell, generation, source, ssrc, sequence, now);
+        return hot.observe(bell, generation, retired, source, ssrc, sequence, now);
     }
     let current = generation.load(Ordering::Acquire);
     if current != *observed_generation {
-        learner.reset();
+        learner.reset_after_repoint(retired.load().as_deref().copied());
         *observed_generation = current;
     }
     RxHotVerdict {
@@ -1017,6 +1018,13 @@ pub struct UdpRtpTransport {
     /// update.
     symmetric_rtp_generation: Arc<AtomicU64>,
 
+    /// The RTP source the last signalled destination change moved away from
+    /// (the previous signalled or latched address). Stored before the
+    /// generation moves; the receive loop hands it to the learner when it
+    /// sees the new generation, so the previous peer's trailing packets are
+    /// never latched as the new destination.
+    retired_rtp_source: Arc<ArcSwapOption<SocketAddr>>,
+
     /// Hot call state (`None` when off): rung after every store the receive
     /// loop or the TX destination cache must observe (`active`, the
     /// symmetric-RTP generation and latch, the remote RTP address, the
@@ -1289,6 +1297,7 @@ impl UdpRtpTransport {
             symmetric_rtp_counters: Arc::new(SymmetricRtpCounters::default()),
             symmetric_rtp_latched: Arc::new(AtomicBool::new(false)),
             symmetric_rtp_generation: Arc::new(AtomicU64::new(0)),
+            retired_rtp_source: Arc::new(ArcSwapOption::from(None)),
             hot_doorbell: crate::executor::hot_state_enabled()
                 .then(|| Arc::new(HotDoorbell::new())),
             remote_rtp_addr: Arc::new(ArcSwapOption::from(None)),
@@ -1383,6 +1392,7 @@ impl UdpRtpTransport {
             symmetric_rtp_counters: self.symmetric_rtp_counters.clone(),
             symmetric_rtp_latched: self.symmetric_rtp_latched.clone(),
             symmetric_rtp_generation: self.symmetric_rtp_generation.clone(),
+            retired_rtp_source: self.retired_rtp_source.clone(),
             remote_rtp_addr: self.remote_rtp_addr.clone(),
             remote_rtcp_addr: self.remote_rtcp_addr.clone(),
             rtcp_mux: self.rtcp_mux.clone(),
@@ -1659,6 +1669,14 @@ impl UdpRtpTransport {
 
     /// Set the remote RTP address
     pub async fn set_remote_rtp_addr(&self, addr: SocketAddr) {
+        // Retire the source this call was talking to (signalled or latched),
+        // unless the destination is unchanged: a refresh to the same address
+        // keeps whatever was retired before.
+        if let Some(previous) = self.remote_rtp_addr.load().as_deref().copied() {
+            if previous != addr {
+                self.retired_rtp_source.store(Some(Arc::new(previous)));
+            }
+        }
         self.symmetric_rtp_latched.store(false, Ordering::Release);
         self.remote_rtp_addr.store(Some(Arc::new(addr)));
         self.symmetric_rtp_generation.fetch_add(1, Ordering::AcqRel);

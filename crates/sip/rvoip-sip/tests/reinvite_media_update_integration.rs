@@ -47,6 +47,9 @@ struct Uac {
     sip: UdpSocket,
     rtp: [UdpSocket; 2],
     server: std::net::SocketAddr,
+    /// Offer `sendrecv` instead of `recvonly` (tests that need the engine to
+    /// accept the peer's RTP).
+    duplex: bool,
 }
 
 impl Uac {
@@ -56,6 +59,7 @@ impl Uac {
             sip: bind().await,
             rtp: [bind().await, bind().await],
             server: format!("127.0.0.1:{server_port}").parse().unwrap(),
+            duplex: false,
         }
     }
 
@@ -65,9 +69,10 @@ impl Uac {
 
     /// A `recvonly` PCMU offer or answer naming `rtp[index]`.
     fn sdp(&self, index: usize, version: u32) -> String {
+        let direction = if self.duplex { "sendrecv" } else { "recvonly" };
         format!(
             "v=0\r\no=uac 1 {version} IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
-             m=audio {} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=recvonly\r\n",
+             m=audio {} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na={direction}\r\n",
             self.rtp[index].local_addr().unwrap().port()
         )
     }
@@ -214,8 +219,13 @@ async fn next_reinvite(server: &mut StreamPeer) -> Event {
 }
 
 async fn established() -> (StreamPeer, SessionHandle, Uac, Reply) {
+    established_with(false).await
+}
+
+async fn established_with(duplex: bool) -> (StreamPeer, SessionHandle, Uac, Reply) {
     let (mut server, port) = start_server().await;
-    let uac = Uac::new(port).await;
+    let mut uac = Uac::new(port).await;
+    uac.duplex = duplex;
     let answerer = tokio::spawn(async move {
         let incoming = tokio::time::timeout(DEADLINE, server.wait_for_incoming())
             .await
@@ -375,4 +385,130 @@ async fn late_offer_ack_without_sdp_keeps_media() {
     assert!(uac.rtp[1].try_recv_from(&mut buf).is_err());
     assert!(!call.state().await.map(|s| s.is_final()).unwrap_or(true));
     feeder.abort();
+}
+
+/// One 20 ms PCMU RTP packet whose payload is the constant byte `fill`
+/// (`0x80` decodes to a large positive sample, `0x00` to a large negative one,
+/// so the sign of a decoded frame tells which peer sent it).
+fn rtp_packet(ssrc: u32, seq: u16, fill: u8) -> Vec<u8> {
+    let mut packet = vec![0x80, 0x00];
+    packet.extend_from_slice(&seq.to_be_bytes());
+    packet.extend_from_slice(&(u32::from(seq) * 160).to_be_bytes());
+    packet.extend_from_slice(&ssrc.to_be_bytes());
+    packet.extend(std::iter::repeat_n(fill, 160));
+    packet
+}
+
+/// The RTP address the answerer's SDP names.
+fn answer_rtp_addr(sdp: &str) -> std::net::SocketAddr {
+    let port = sdp
+        .lines()
+        .find_map(|l| l.strip_prefix("m=audio "))
+        .and_then(|l| l.split_whitespace().next())
+        .and_then(|p| p.parse::<u16>().ok())
+        .expect("m=audio port");
+    format!("127.0.0.1:{port}").parse().unwrap()
+}
+
+const OLD_FILL: u8 = 0x80;
+const NEW_FILL: u8 = 0x00;
+
+/// A handover: the old peer (`rtp[0]`) is latched, the media is re-pointed to
+/// the new peer (`rtp[1]`) through SDP, and the old peer keeps sending for a
+/// while after the ACK (it is BYEd only after the new peer is connected),
+/// starting before the new peer's first packet. Nothing may latch back to the
+/// old peer: outbound audio goes only to the new port and the application
+/// only receives the new peer's audio.
+async fn trailing_old_peer_rtp_is_ignored(late_offer: bool) {
+    let (_server, call, uac, established) = established_with(true).await;
+    let rtp_target = answer_rtp_addr(&established.body);
+    let (sender, mut receiver) = call.audio().await.expect("audio").split();
+    let feeder = tokio::spawn(async move {
+        for i in 0u32.. {
+            let frame = AudioFrame::new(vec![1000i16; 160], 8_000, 1, i.wrapping_mul(160));
+            if sender.send(frame).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    // The old peer talks first, so the engine latches it.
+    for seq in 0..5u16 {
+        uac.rtp[0]
+            .send_to(&rtp_packet(0x1111, seq, OLD_FILL), rtp_target)
+            .await
+            .unwrap();
+    }
+    packets(&uac.rtp[0], 5).await;
+
+    let sdp_for_new = uac.sdp(1, 2);
+    let reply = if late_offer {
+        uac.reinvite(&established, None).await
+    } else {
+        uac.reinvite(&established, Some(&sdp_for_new)).await
+    };
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    uac.ack(&reply, 2, late_offer.then_some(sdp_for_new.as_str()))
+        .await;
+
+    // After the ACK: 15 more old-peer packets (~300 ms); the new peer's
+    // first packet comes after the fifth of them.
+    let (old, new) = (&uac.rtp[0], &uac.rtp[1]);
+    let sending = async {
+        for i in 0u16..80 {
+            if i < 15 {
+                old.send_to(&rtp_packet(0x1111, 5 + i, OLD_FILL), rtp_target)
+                    .await
+                    .unwrap();
+            }
+            if i >= 5 {
+                new.send_to(&rtp_packet(0x2222, i, NEW_FILL), rtp_target)
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    // The application's view: once the new peer's audio shows up, every
+    // later frame is the new peer's.
+    let receiving = async {
+        tokio::time::timeout(DEADLINE, async {
+            let mut new_frames = 0;
+            while new_frames < 20 {
+                let frame = receiver.recv().await.expect("audio frame");
+                let positive = frame.samples.iter().any(|s| *s > 1000);
+                let negative = frame.samples.iter().any(|s| *s < -1000);
+                if negative {
+                    new_frames += 1;
+                } else if positive {
+                    assert_eq!(new_frames, 0, "old peer audio delivered after the switch");
+                }
+            }
+        })
+        .await
+        .expect("new peer audio reaches the application");
+    };
+    tokio::join!(sending, receiving);
+
+    // Outbound audio: only the new port, now that the old peer's trailing
+    // packets were all seen.
+    drain(&uac.rtp[0]);
+    packets(&uac.rtp[1], 10).await;
+    let mut buf = vec![0u8; 2048];
+    assert!(
+        uac.rtp[0].try_recv_from(&mut buf).is_err(),
+        "the engine sends audio back to the previous peer"
+    );
+    feeder.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_offer_reinvite_ignores_trailing_old_peer_rtp() {
+    trailing_old_peer_rtp_is_ignored(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offer_reinvite_ignores_trailing_old_peer_rtp() {
+    trailing_old_peer_rtp_is_ignored(false).await;
 }

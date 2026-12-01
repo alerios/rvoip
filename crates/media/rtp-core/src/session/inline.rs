@@ -514,11 +514,14 @@ mod tests {
             session.set_clock_rate(8_000);
             let reset = session.get_stats();
             // The control plane moves the remote address; the next packet's
-            // source wins again, as in v1.
+            // source wins again, as in v1. The new source is another socket:
+            // the previous peer's packets no longer latch.
+            let new_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let new_peer_addr = new_peer.local_addr().unwrap();
             session.set_remote_addr(elsewhere).await;
             let moved = session.get_stats();
             for seq in [24_u16, 25] {
-                send_all(&peer, destination, &[seq]).await;
+                send_all(&new_peer, destination, &[seq]).await;
                 let _ = next_published(&mut events).await;
             }
             let last = session.get_stats();
@@ -537,13 +540,13 @@ mod tests {
                 key(&first, peer_addr),
                 key(&reset, peer_addr),
                 key(&moved, peer_addr),
-                key(&last, peer_addr),
+                key(&last, new_peer_addr),
             ));
         }
         assert_eq!(
             results[1].3,
             (7, 7 * 172, 0, 1, 1, true),
-            "v2: seven packets, one duplicate, one late, from the peer"
+            "v2: seven packets, one duplicate, one late, the last two from the new peer"
         );
         assert_eq!(
             results[0], results[1],

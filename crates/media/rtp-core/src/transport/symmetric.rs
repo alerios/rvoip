@@ -116,6 +116,9 @@ pub(crate) struct SymmetricRtpLearner {
     latched: Option<LatchedSource>,
     candidate: Option<RebindCandidate>,
     rebindings: u8,
+    /// The source the signalled destination moved away from (see
+    /// [`Self::reset_after_repoint`]). Packets from it are never latched.
+    retired: Option<SocketAddr>,
 }
 
 impl SymmetricRtpLearner {
@@ -125,6 +128,7 @@ impl SymmetricRtpLearner {
             latched: None,
             candidate: None,
             rebindings: 0,
+            retired: None,
         }
     }
 
@@ -132,6 +136,19 @@ impl SymmetricRtpLearner {
         self.latched = None;
         self.candidate = None;
         self.rebindings = 0;
+        self.retired = None;
+    }
+
+    /// Restart learning after signalling moved the remote destination, and
+    /// remember `retired`, the source it moved away from. The previous peer
+    /// commonly keeps sending for a short while (a handover BYEs it only
+    /// after the new peer is connected); its packets must not become the
+    /// first latched source of the new generation, which would send the
+    /// call's media back to it. Sources other than `retired` are learned as
+    /// before.
+    pub(crate) fn reset_after_repoint(&mut self, retired: Option<SocketAddr>) {
+        self.reset();
+        self.retired = retired;
     }
 
     pub(crate) fn observe(
@@ -143,6 +160,10 @@ impl SymmetricRtpLearner {
     ) -> SymmetricRtpDecision {
         if !self.policy.enabled {
             return SymmetricRtpDecision::Accept;
+        }
+
+        if self.retired == Some(source) {
+            return SymmetricRtpDecision::Reject;
         }
 
         let Some(mut latched) = self.latched else {
@@ -312,6 +333,39 @@ mod tests {
         assert_eq!(
             learner.observe(candidate, 7, 102, now),
             SymmetricRtpDecision::Probation
+        );
+    }
+
+    #[test]
+    fn retired_source_is_never_latched_but_new_sources_are() {
+        let now = Instant::now();
+        let mut learner = SymmetricRtpLearner::new(SymmetricRtpPolicy::default());
+        let old = addr([192, 0, 2, 10], 20_000);
+        let new = addr([192, 0, 2, 11], 30_000);
+        learner.observe(old, 7, 100, now);
+        learner.reset_after_repoint(Some(old));
+        // Trailing packets from the previous peer do not latch, however many.
+        for sequence in 101..110 {
+            assert_eq!(
+                learner.observe(old, 7, sequence, now),
+                SymmetricRtpDecision::Reject
+            );
+        }
+        // A new source still latches initially.
+        assert_eq!(
+            learner.observe(new, 9, 1, now),
+            SymmetricRtpDecision::LatchInitial
+        );
+        // And the previous peer stays rejected after that.
+        assert_eq!(
+            learner.observe(old, 7, 111, now),
+            SymmetricRtpDecision::Reject
+        );
+        // A plain reset forgets the retired source.
+        learner.reset();
+        assert_eq!(
+            learner.observe(old, 7, 112, now),
+            SymmetricRtpDecision::LatchInitial
         );
     }
 }

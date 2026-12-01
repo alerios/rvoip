@@ -20,6 +20,7 @@
 //!
 //! [`MediaExecutorConfig::hot_state`]: crate::executor::MediaExecutorConfig::hot_state
 
+use arc_swap::ArcSwapOption;
 use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -174,6 +175,7 @@ impl RxHot {
         &mut self,
         bell: u64,
         generation: &AtomicU64,
+        retired: &ArcSwapOption<SocketAddr>,
         source: SocketAddr,
         ssrc: u32,
         sequence: u16,
@@ -183,7 +185,9 @@ impl RxHot {
             if gate(&mut entry.bell_generation, bell) {
                 let current = generation.load(Ordering::Acquire);
                 if current != entry.observed_generation {
-                    entry.learner.reset();
+                    entry
+                        .learner
+                        .reset_after_repoint(retired.load().as_deref().copied());
                     entry.observed_generation = current;
                 }
             }
@@ -322,7 +326,15 @@ mod tests {
                     plain_observed = current;
                 }
                 let expected = plain.observe(source, ssrc, sequence, now);
-                let got = hot.observe(bell.read(), &generation, source, ssrc, sequence, now);
+                let got = hot.observe(
+                    bell.read(),
+                    &generation,
+                    &ArcSwapOption::from(None),
+                    source,
+                    ssrc,
+                    sequence,
+                    now,
+                );
                 assert_eq!(got.decision, expected, "lane={lane} packet {index}");
                 assert_eq!(
                     got.latched_ssrc_known,
