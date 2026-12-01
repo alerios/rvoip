@@ -10,6 +10,36 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
+use tracing::debug;
+
+/// Most sources remembered as retired by SDP re-points. A handover leaves the
+/// previous peer's trailing packets for a short while, so a chain of quick
+/// re-points (A to B to C) must still refuse A; four covers that. When the
+/// set is full the oldest entry is dropped.
+pub(crate) const MAX_RETIRED_SOURCES: usize = 4;
+
+/// The retired sources shared between the control plane (writer) and the
+/// receive loop (reads it when it sees a new generation), oldest first.
+pub(crate) type RetiredSources = ArcSwap<Vec<SocketAddr>>;
+
+/// `set` with `retired` added (as the newest, dropping the oldest beyond
+/// [`MAX_RETIRED_SOURCES`]) and `unretired` removed: the address a
+/// re-point now names is the live peer again and must be learnable.
+pub(crate) fn retire_sources(set: &RetiredSources, retired: &[SocketAddr], unretired: SocketAddr) {
+    set.rcu(|current| {
+        let mut next: Vec<SocketAddr> = current
+            .iter()
+            .copied()
+            .filter(|a| *a != unretired && !retired.contains(a))
+            .collect();
+        next.extend(retired.iter().copied().filter(|a| *a != unretired));
+        let excess = next.len().saturating_sub(MAX_RETIRED_SOURCES);
+        next.drain(..excess);
+        next
+    });
+}
+
 /// Policy for learning and rebinding a symmetric-RTP destination.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SymmetricRtpPolicy {
@@ -116,9 +146,12 @@ pub(crate) struct SymmetricRtpLearner {
     latched: Option<LatchedSource>,
     candidate: Option<RebindCandidate>,
     rebindings: u8,
-    /// The source the signalled destination moved away from (see
-    /// [`Self::reset_after_repoint`]). Packets from it are never latched.
-    retired: Option<SocketAddr>,
+    /// The sources signalled destination changes moved away from (see
+    /// [`Self::reset_after_repoint`]), at most [`MAX_RETIRED_SOURCES`].
+    /// Packets from them are never latched.
+    retired: Vec<SocketAddr>,
+    /// Whether this generation already logged a retired-source drop.
+    retired_drop_logged: bool,
 }
 
 impl SymmetricRtpLearner {
@@ -128,7 +161,8 @@ impl SymmetricRtpLearner {
             latched: None,
             candidate: None,
             rebindings: 0,
-            retired: None,
+            retired: Vec::new(),
+            retired_drop_logged: false,
         }
     }
 
@@ -136,19 +170,22 @@ impl SymmetricRtpLearner {
         self.latched = None;
         self.candidate = None;
         self.rebindings = 0;
-        self.retired = None;
+        self.retired.clear();
+        self.retired_drop_logged = false;
     }
 
     /// Restart learning after signalling moved the remote destination, and
-    /// remember `retired`, the source it moved away from. The previous peer
+    /// remember `retired`, the sources it moved away from (at most
+    /// [`MAX_RETIRED_SOURCES`], the newest kept). The previous peer
     /// commonly keeps sending for a short while (a handover BYEs it only
     /// after the new peer is connected); its packets must not become the
     /// first latched source of the new generation, which would send the
     /// call's media back to it. Sources other than `retired` are learned as
     /// before.
-    pub(crate) fn reset_after_repoint(&mut self, retired: Option<SocketAddr>) {
+    pub(crate) fn reset_after_repoint(&mut self, retired: &[SocketAddr]) {
         self.reset();
-        self.retired = retired;
+        let excess = retired.len().saturating_sub(MAX_RETIRED_SOURCES);
+        self.retired.extend_from_slice(&retired[excess..]);
     }
 
     pub(crate) fn observe(
@@ -162,7 +199,11 @@ impl SymmetricRtpLearner {
             return SymmetricRtpDecision::Accept;
         }
 
-        if self.retired == Some(source) {
+        if self.retired.contains(&source) {
+            if !self.retired_drop_logged {
+                self.retired_drop_logged = true;
+                debug!("dropping RTP from a source retired by an SDP re-point");
+            }
             return SymmetricRtpDecision::Reject;
         }
 
@@ -343,7 +384,7 @@ mod tests {
         let old = addr([192, 0, 2, 10], 20_000);
         let new = addr([192, 0, 2, 11], 30_000);
         learner.observe(old, 7, 100, now);
-        learner.reset_after_repoint(Some(old));
+        learner.reset_after_repoint(&[old]);
         // Trailing packets from the previous peer do not latch, however many.
         for sequence in 101..110 {
             assert_eq!(
@@ -367,5 +408,35 @@ mod tests {
             learner.observe(old, 7, 112, now),
             SymmetricRtpDecision::LatchInitial
         );
+    }
+
+    #[test]
+    fn a_chain_of_repoints_still_refuses_the_first_peer() {
+        let now = Instant::now();
+        let mut learner = SymmetricRtpLearner::new(SymmetricRtpPolicy::default());
+        let (a, b) = (addr([192, 0, 2, 10], 20_000), addr([192, 0, 2, 11], 20_000));
+        let c = addr([192, 0, 2, 12], 20_000);
+        // A to B to C: both earlier peers are retired.
+        learner.reset_after_repoint(&[a, b]);
+        assert_eq!(learner.observe(a, 1, 1, now), SymmetricRtpDecision::Reject);
+        assert_eq!(learner.observe(b, 2, 1, now), SymmetricRtpDecision::Reject);
+        assert_eq!(
+            learner.observe(c, 3, 1, now),
+            SymmetricRtpDecision::LatchInitial
+        );
+    }
+
+    #[test]
+    fn retired_set_is_bounded_oldest_dropped_and_unretire_works() {
+        let set = RetiredSources::from_pointee(Vec::new());
+        let ports: Vec<SocketAddr> = (0..6).map(|i| addr([192, 0, 2, 1], 1000 + i)).collect();
+        for p in &ports {
+            retire_sources(&set, &[*p], addr([192, 0, 2, 99], 1));
+        }
+        assert_eq!(**set.load(), ports[2..].to_vec());
+        // Re-pointing back to a retired address makes it learnable again.
+        retire_sources(&set, &[], ports[3]);
+        assert!(!set.load().contains(&ports[3]));
+        assert_eq!(set.load().len(), MAX_RETIRED_SOURCES - 1);
     }
 }

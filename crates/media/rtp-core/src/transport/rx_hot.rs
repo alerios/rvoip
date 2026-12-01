@@ -20,13 +20,13 @@
 //!
 //! [`MediaExecutorConfig::hot_state`]: crate::executor::MediaExecutorConfig::hot_state
 
-use arc_swap::ArcSwapOption;
+use arc_swap::ArcSwap;
 use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use super::symmetric::{SymmetricRtpDecision, SymmetricRtpLearner};
+use super::symmetric::{RetiredSources, SymmetricRtpDecision, SymmetricRtpLearner};
 use super::SymmetricRtpPolicy;
 use crate::hot_state::{gate, HotHandle, HotSlab, NEVER_SEEN};
 
@@ -175,7 +175,7 @@ impl RxHot {
         &mut self,
         bell: u64,
         generation: &AtomicU64,
-        retired: &ArcSwapOption<SocketAddr>,
+        retired: &RetiredSources,
         source: SocketAddr,
         ssrc: u32,
         sequence: u16,
@@ -185,9 +185,7 @@ impl RxHot {
             if gate(&mut entry.bell_generation, bell) {
                 let current = generation.load(Ordering::Acquire);
                 if current != entry.observed_generation {
-                    entry
-                        .learner
-                        .reset_after_repoint(retired.load().as_deref().copied());
+                    entry.learner.reset_after_repoint(&retired.load());
                     entry.observed_generation = current;
                 }
             }
@@ -329,7 +327,7 @@ mod tests {
                 let got = hot.observe(
                     bell.read(),
                     &generation,
-                    &ArcSwapOption::from(None),
+                    &ArcSwap::from_pointee(Vec::new()),
                     source,
                     ssrc,
                     sequence,

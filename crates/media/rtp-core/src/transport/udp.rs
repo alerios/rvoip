@@ -333,7 +333,7 @@ fn log_malformed_rtp_packet(
 use super::allocator::{GlobalPortAllocator, PairingStrategy, PortAllocator};
 use super::rx_hot::{RxHot, RxHotVerdict};
 use super::srtp_rx::{OwnerSrtpRx, PreviousRecv, SrtpRecvShared, SrtpRecvSlot};
-use super::symmetric::{SymmetricRtpDecision, SymmetricRtpLearner};
+use super::symmetric::{retire_sources, RetiredSources, SymmetricRtpDecision, SymmetricRtpLearner};
 use super::validation::{bind_media_udp_socket, PlatformSocketStrategy};
 use super::{RtpTransport, RtpTransportConfig, SymmetricRtpDiagnostics, SymmetricRtpPolicy};
 use crate::error::Error;
@@ -675,7 +675,7 @@ fn observe_symmetric_rtp(
     rx_hot: Option<&mut RxHot>,
     bell: u64,
     generation: &AtomicU64,
-    retired: &ArcSwapOption<SocketAddr>,
+    retired: &RetiredSources,
     learner: &mut SymmetricRtpLearner,
     observed_generation: &mut u64,
     source: SocketAddr,
@@ -688,7 +688,7 @@ fn observe_symmetric_rtp(
     }
     let current = generation.load(Ordering::Acquire);
     if current != *observed_generation {
-        learner.reset_after_repoint(retired.load().as_deref().copied());
+        learner.reset_after_repoint(&retired.load());
         *observed_generation = current;
     }
     RxHotVerdict {
@@ -1023,7 +1023,12 @@ pub struct UdpRtpTransport {
     /// generation moves; the receive loop hands it to the learner when it
     /// sees the new generation, so the previous peer's trailing packets are
     /// never latched as the new destination.
-    retired_rtp_source: Arc<ArcSwapOption<SocketAddr>>,
+    retired_rtp_sources: Arc<RetiredSources>,
+
+    /// The last remote RTP address SIGNALLED (SDP) through
+    /// `set_remote_rtp_addr`, as opposed to `remote_rtp_addr`, which latching
+    /// overwrites. A re-point retires sources only when this changes.
+    signalled_rtp_addr: ArcSwapOption<SocketAddr>,
 
     /// Hot call state (`None` when off): rung after every store the receive
     /// loop or the TX destination cache must observe (`active`, the
@@ -1297,7 +1302,8 @@ impl UdpRtpTransport {
             symmetric_rtp_counters: Arc::new(SymmetricRtpCounters::default()),
             symmetric_rtp_latched: Arc::new(AtomicBool::new(false)),
             symmetric_rtp_generation: Arc::new(AtomicU64::new(0)),
-            retired_rtp_source: Arc::new(ArcSwapOption::from(None)),
+            retired_rtp_sources: Arc::new(RetiredSources::from_pointee(Vec::new())),
+            signalled_rtp_addr: ArcSwapOption::from(None),
             hot_doorbell: crate::executor::hot_state_enabled()
                 .then(|| Arc::new(HotDoorbell::new())),
             remote_rtp_addr: Arc::new(ArcSwapOption::from(None)),
@@ -1392,7 +1398,7 @@ impl UdpRtpTransport {
             symmetric_rtp_counters: self.symmetric_rtp_counters.clone(),
             symmetric_rtp_latched: self.symmetric_rtp_latched.clone(),
             symmetric_rtp_generation: self.symmetric_rtp_generation.clone(),
-            retired_rtp_source: self.retired_rtp_source.clone(),
+            retired_rtp_sources: self.retired_rtp_sources.clone(),
             remote_rtp_addr: self.remote_rtp_addr.clone(),
             remote_rtcp_addr: self.remote_rtcp_addr.clone(),
             rtcp_mux: self.rtcp_mux.clone(),
@@ -1669,14 +1675,21 @@ impl UdpRtpTransport {
 
     /// Set the remote RTP address
     pub async fn set_remote_rtp_addr(&self, addr: SocketAddr) {
-        // Retire the source this call was talking to (signalled or latched),
-        // unless the destination is unchanged: a refresh to the same address
-        // keeps whatever was retired before.
-        if let Some(previous) = self.remote_rtp_addr.load().as_deref().copied() {
-            if previous != addr {
-                self.retired_rtp_source.store(Some(Arc::new(previous)));
-            }
+        // A genuinely new signalled address retires the sources the old peer
+        // sends from: where the call currently sends (the latched source when
+        // latching happened) and the previously signalled address. The same
+        // signalled address again (hold/resume, codec change) retires
+        // nothing: a NAT'd peer that signals X but sends from Y keeps being
+        // learnable. The newly signalled address is the live peer, so it is
+        // removed from the retired set.
+        let previous_signalled = self.signalled_rtp_addr.swap(Some(Arc::new(addr)));
+        let changed = previous_signalled.as_deref().is_some_and(|p| *p != addr);
+        let mut retired = Vec::new();
+        if changed {
+            retired.extend(previous_signalled.as_deref().copied());
+            retired.extend(self.remote_rtp_addr.load().as_deref().copied());
         }
+        retire_sources(&self.retired_rtp_sources, &retired, addr);
         self.symmetric_rtp_latched.store(false, Ordering::Release);
         self.remote_rtp_addr.store(Some(Arc::new(addr)));
         self.symmetric_rtp_generation.fetch_add(1, Ordering::AcqRel);
@@ -3728,6 +3741,109 @@ mod tests {
         let rendered = format!("{diagnostics:?}");
         assert!(!rendered.contains("127.0.0.1"));
         assert!(!rendered.contains("10203040"));
+    }
+
+    async fn repoint_test_transport(
+        name: &str,
+    ) -> (UdpRtpTransport, SocketAddr, broadcast::Receiver<RtpEvent>) {
+        let config = RtpTransportConfig {
+            local_rtp_addr: "127.0.0.1:0".parse().unwrap(),
+            local_rtcp_addr: None,
+            symmetric_rtp: true,
+            rtcp_mux: true,
+            session_id: Some(name.to_string()),
+            use_port_allocator: false,
+            buffer_config: Default::default(),
+        };
+        let transport =
+            UdpRtpTransport::new_with_symmetric_rtp_policy(config, SymmetricRtpPolicy::default())
+                .await
+                .unwrap();
+        let destination = transport.local_rtp_addr().unwrap();
+        let events = transport.subscribe();
+        (transport, destination, events)
+    }
+
+    async fn send_rtp(socket: &UdpSocket, destination: SocketAddr, seq: u16, ssrc: u32) {
+        let packet = RtpPacket::new(
+            RtpHeader::new(0, seq, u32::from(seq) * 160, ssrc),
+            Bytes::from_static(b"audio"),
+        )
+        .serialize()
+        .expect("serialize RTP");
+        socket
+            .send_to(&packet, destination)
+            .await
+            .expect("send RTP");
+    }
+
+    async fn delivered(events: &mut broadcast::Receiver<RtpEvent>) -> bool {
+        tokio::time::timeout(Duration::from_millis(300), events.recv())
+            .await
+            .is_ok()
+    }
+
+    /// A NAT'd peer signals X in SDP but sends from Y, and the engine latches
+    /// Y. A re-INVITE (hold/resume, codec change) naming the SAME X must not
+    /// retire Y: its packets stay accepted and it is learned again.
+    #[tokio::test]
+    async fn same_signalled_address_does_not_retire_the_latched_source() {
+        let (transport, destination, mut events) = repoint_test_transport("same-sdp").await;
+        let signalled = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let actual = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (signalled_addr, actual_addr) = (
+            signalled.local_addr().unwrap(),
+            actual.local_addr().unwrap(),
+        );
+
+        transport.set_remote_rtp_addr(signalled_addr).await;
+        send_rtp(&actual, destination, 1, 0x77).await;
+        assert!(delivered(&mut events).await, "initial latch");
+        assert_eq!(transport.remote_rtp_addr().await, Some(actual_addr));
+
+        // Same signalled address again.
+        transport.set_remote_rtp_addr(signalled_addr).await;
+        send_rtp(&actual, destination, 2, 0x77).await;
+        assert!(
+            delivered(&mut events).await,
+            "the NAT'd peer is still heard"
+        );
+        assert_eq!(transport.remote_rtp_addr().await, Some(actual_addr));
+        assert_eq!(transport.symmetric_rtp_diagnostics().rejected_packets, 0);
+    }
+
+    /// A to B to C: after two quick re-points the first peer's trailing
+    /// packets are refused as well as the second's.
+    #[tokio::test]
+    async fn chain_of_repoints_refuses_every_earlier_peer() {
+        let (transport, destination, mut events) = repoint_test_transport("repoint-chain").await;
+        let (a, b, c) = (
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        );
+        transport.set_remote_rtp_addr(a.local_addr().unwrap()).await;
+        send_rtp(&a, destination, 1, 0xA).await;
+        assert!(delivered(&mut events).await);
+        transport.set_remote_rtp_addr(b.local_addr().unwrap()).await;
+        transport.set_remote_rtp_addr(c.local_addr().unwrap()).await;
+
+        for seq in 2..6 {
+            send_rtp(&a, destination, seq, 0xA).await;
+            send_rtp(&b, destination, seq, 0xB).await;
+        }
+        assert!(!delivered(&mut events).await, "retired peers are dropped");
+        assert_eq!(
+            transport.remote_rtp_addr().await,
+            Some(c.local_addr().unwrap())
+        );
+        send_rtp(&c, destination, 1, 0xC).await;
+        assert!(delivered(&mut events).await);
+        assert_eq!(
+            transport.remote_rtp_addr().await,
+            Some(c.local_addr().unwrap())
+        );
+        assert_eq!(transport.symmetric_rtp_diagnostics().rejected_packets, 8);
     }
 
     #[tokio::test]

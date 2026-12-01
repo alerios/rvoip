@@ -226,7 +226,7 @@ impl Run {
             symmetric_rtp_counters: Arc::clone(&counters),
             symmetric_rtp_latched: Arc::clone(&latched),
             symmetric_rtp_generation: Arc::clone(&generation),
-            retired_rtp_source: Arc::new(ArcSwapOption::from(None)),
+            retired_rtp_sources: Arc::new(RetiredSources::from_pointee(Vec::new())),
             remote_rtp_addr: Arc::clone(&remote),
             remote_rtcp_addr: Arc::new(ArcSwapOption::from(None)),
             rtcp_mux: Arc::new(AtomicBool::new(true)),
