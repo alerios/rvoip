@@ -37,6 +37,7 @@ use crate::sdp::attributes::extmap;
 use crate::sdp::attributes::fmtp::parse_fmtp;
 use crate::sdp::attributes::group;
 use crate::sdp::attributes::ice;
+use crate::sdp::attributes::label;
 use crate::sdp::attributes::mid;
 use crate::sdp::attributes::msid;
 use crate::sdp::attributes::ptime;
@@ -202,6 +203,10 @@ pub fn parse_attribute(value: &str) -> Result<ParsedAttribute> {
             "mid" => {
                 let mid_val = mid::parse_mid(val)?;
                 Ok(ParsedAttribute::Mid(mid_val))
+            }
+            "label" => {
+                let label_val = label::parse_label(val)?;
+                Ok(ParsedAttribute::Value("label".to_string(), label_val))
             }
             "msid" => {
                 let (stream_id, track_id) = msid::parse_msid(val)?;
@@ -758,6 +763,15 @@ mod tests {
         } else {
             panic!("Expected Setup attribute");
         }
+    }
+
+    #[test]
+    fn test_parse_label() {
+        assert_eq!(
+            parse_attribute("label:caller").unwrap(),
+            ParsedAttribute::Value("label".to_string(), "caller".to_string())
+        );
+        assert!(parse_attribute("label:").is_err());
     }
 
     #[test]

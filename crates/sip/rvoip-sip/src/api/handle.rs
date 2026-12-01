@@ -1418,6 +1418,120 @@ impl SessionHandle {
         Ok(AudioStream::new(send_tx, AudioReceiver::new(recv_rx)))
     }
 
+    /// A send-only audio handle for one labelled stream of a call answered
+    /// with [`IncomingCall::accept_streams`](crate::api::incoming::IncomingCall::accept_streams).
+    ///
+    /// The frames sent through the returned [`AudioSender`] go out on that
+    /// stream's own RTP port; the other streams are unaffected. The sender
+    /// stops with the call, like the one from [`audio`](Self::audio).
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::InvalidInput`] when the call has no stream answered
+    /// under `label`, and the lifecycle errors [`audio`](Self::audio) returns.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # async fn example(call: rvoip_sip::SessionHandle) -> rvoip_sip::Result<()> {
+    /// let caller = call.stream_audio_sender("caller").await?;
+    /// let frame = rvoip_media_core::types::AudioFrame::new(vec![0i16; 160], 8000, 1, 0);
+    /// caller.send(frame).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn stream_audio_sender(&self, label: &str) -> Result<AudioSender> {
+        let lifecycle_handle = self.exact_lifecycle_handle()?;
+        if !self
+            .coordinator
+            .has_stream_label_exact(&lifecycle_handle, label)
+        {
+            return Err(SessionError::InvalidInput(format!(
+                "call {} has no stream labelled `{label}`",
+                self.call_id
+            )));
+        }
+        let authority = self.coordinator.helpers.state_machine.store.authority();
+        let mut send_cancellation = {
+            let cancellation_guard = authority
+                .try_operation_exact(lifecycle_handle.key(), SessionOperationKind::Media)
+                .map_err(|error| {
+                    SessionError::SessionNotFound(format!(
+                        "Session {} is no longer the current media lifetime: {error}",
+                        self.call_id
+                    ))
+                })?;
+            let cancellation = cancellation_guard.cancellation().ok_or_else(|| {
+                SessionError::InvalidTransition(format!(
+                    "Session {} has no lifecycle cancellation signal",
+                    self.call_id
+                ))
+            })?;
+            cancellation_guard.finish_rollback();
+            cancellation
+        };
+
+        let coordinator = self.coordinator.clone();
+        let call_id = self.call_id.clone();
+        let label = label.to_string();
+        let (send_tx, mut send_rx) = AudioSender::channel(AUDIO_SEND_PENDING_FRAMES);
+        let send_failure = send_tx.failure_slot();
+        let mut send_generation = send_rx.generation_changes();
+        tokio::spawn(async move {
+            loop {
+                let delivery = tokio::select! {
+                    biased;
+                    changed = send_cancellation.changed() => {
+                        if changed.is_err() || *send_cancellation.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    delivery = send_rx.recv() => delivery,
+                };
+                let Some(mut delivery) = delivery else {
+                    break;
+                };
+                let accepted_generation = *send_generation.borrow_and_update();
+                if send_rx.is_closed() {
+                    break;
+                }
+                if delivery.generation() != accepted_generation {
+                    continue;
+                }
+                let frame = delivery.take();
+                tokio::select! {
+                    biased;
+                    changed = send_cancellation.changed() => {
+                        if changed.is_err() || *send_cancellation.borrow() {
+                            break;
+                        }
+                    }
+                    changed = send_generation.changed() => {
+                        if changed.is_err() || send_rx.is_closed() {
+                            break;
+                        }
+                    }
+                    result = coordinator.send_stream_audio_exact(&lifecycle_handle, &label, frame) => {
+                        if let Err(error) = result {
+                            tracing::warn!(
+                                call_id = %call_id,
+                                stream = %label,
+                                "audio send stream stopped; the stream can no longer send audio: {error}"
+                            );
+                            send_failure.record(format!(
+                                "the stream can no longer send audio: {error}"
+                            ));
+                            break;
+                        }
+                        delivery.mark_submitted();
+                    }
+                }
+            }
+        });
+        Ok(send_tx)
+    }
+
     // ===== State / info =====
 
     /// Get the current call state from the session store.

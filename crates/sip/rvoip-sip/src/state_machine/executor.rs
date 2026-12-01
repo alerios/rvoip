@@ -728,6 +728,9 @@ struct EventStateInput {
     local_sdp: Option<String>,
     sdp_negotiated: Option<bool>,
     response: Option<ResponseStateInput>,
+    /// Per-stream answers of `accept_streams`, consumed by the UAS answer
+    /// negotiation of the same event.
+    stream_answers: Option<Vec<crate::api::streams::StreamAnswer>>,
     outbound_session: Option<OutboundSessionStateInput>,
     registration_start: Option<RegistrationStartInput>,
     transfer_request: Option<TransferRequestStateInput>,
@@ -1081,6 +1084,9 @@ impl EventStateInput {
         }
         if let Some(response) = self.response {
             response.apply(session);
+        }
+        if self.stream_answers.is_some() {
+            session.pending_stream_answers = self.stream_answers;
         }
         if let Some(input) = self.outbound_session {
             session.credentials = input.credentials;
@@ -2995,6 +3001,26 @@ impl StateMachine {
             event,
             EventStateInput {
                 response: Some(response),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Accept an inbound INVITE answering several labelled audio m-lines.
+    /// The per-stream answers ride the event; the UAS answer negotiation of
+    /// the same `AcceptCall` extends its SDP with them.
+    pub(crate) async fn process_accept_streams_exact(
+        &self,
+        handle: &SessionRegistryHandle,
+        answers: Vec<crate::api::streams::StreamAnswer>,
+    ) -> Result<ProcessEventResult, Box<dyn std::error::Error + Send + Sync>> {
+        self.process_event_with_state_input_exact(
+            handle,
+            EventType::AcceptCall,
+            EventStateInput {
+                response: Some(ResponseStateInput::accept(None, Vec::new())),
+                stream_answers: Some(answers),
                 ..Default::default()
             },
         )
@@ -6350,6 +6376,7 @@ mod tests {
             local_sdp: Some("local-sdp".to_string()),
             sdp_negotiated: Some(true),
             response: Some(ResponseStateInput::provisional(181, Vec::new())),
+            stream_answers: None,
             outbound_session: None,
             registration_start: None,
             transfer_request: Some(TransferRequestStateInput::new(

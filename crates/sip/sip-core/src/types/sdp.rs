@@ -1683,6 +1683,24 @@ impl MediaDescription {
         })
     }
 
+    /// The stream label (`a=label:<token>`, RFC 4574), if this media
+    /// description carries one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use rvoip_sip_core::types::sdp::{MediaDescription, ParsedAttribute};
+    /// let media = MediaDescription::new("audio", 49170, "RTP/AVP", vec!["0".to_string()])
+    ///     .with_attribute(ParsedAttribute::Value("label".to_string(), "caller".to_string()));
+    /// assert_eq!(media.label(), Some("caller"));
+    /// ```
+    pub fn label(&self) -> Option<&str> {
+        self.generic_attributes.iter().find_map(|a| match a {
+            ParsedAttribute::Value(k, v) if k.eq_ignore_ascii_case("label") => Some(v.as_str()),
+            _ => None,
+        })
+    }
+
     /// Gets the value of a generic media-level attribute by key.
     ///
     /// Returns:

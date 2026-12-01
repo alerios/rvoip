@@ -15,6 +15,7 @@ pub mod dtls;
 pub mod ice;
 
 // Identification modules
+pub mod label;
 pub mod mid;
 pub mod msid;
 pub mod ssrc;
@@ -53,6 +54,7 @@ pub use extmap::*;
 pub use fmtp::*;
 pub use group::*;
 pub use ice::*;
+pub use label::*;
 pub use mid::*;
 pub use msid::*;
 pub use ptime::*;

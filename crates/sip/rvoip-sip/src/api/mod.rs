@@ -308,6 +308,7 @@ pub mod proxy_coordinator; // Stateful SIP proxy entry point (Phase 6)
 pub mod respond; // Response builders (SIP_API_DESIGN_2 Phase D)
 pub mod send; // Outbound builders (SIP_API_DESIGN_2 Phase C)
 pub mod stream_peer; // StreamPeer, PeerControl, EventReceiver, StreamPeerBuilder
+pub mod streams; // OfferedStream, StreamAnswer, StreamDirection (multi-stream answers)
 pub mod trace_redactor; // SIP_API_DESIGN_2 §12.4 — pluggable trace-output redaction
 pub mod types; // Core data types shared across surfaces
 pub mod unified; // UnifiedCoordinator (lowest-level surface)
@@ -355,6 +356,7 @@ pub use crate::errors::{Result, SessionError};
 
 // Audio
 pub use audio::{AudioReceiver, AudioSender, AudioStream};
+pub use streams::{OfferedStream, StreamAnswer, StreamDirection};
 
 // SessionHandle
 pub use handle::{

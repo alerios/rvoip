@@ -455,6 +455,100 @@ impl IncomingCall {
         self.accept_builder().with_sdp(sdp).send().await
     }
 
+    /// The audio m-lines of the INVITE's SDP offer, in offer order.
+    ///
+    /// Empty when the INVITE carried no (parsable) offer or no audio m-line.
+    /// See [`accept_streams`](Self::accept_streams).
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # fn example(incoming: rvoip_sip::IncomingCall) {
+    /// for stream in incoming.offered_streams() {
+    ///     println!("m-line {} label {:?} {:?}", stream.index, stream.label, stream.direction);
+    /// }
+    /// # }
+    /// ```
+    pub fn offered_streams(&self) -> Vec<crate::api::streams::OfferedStream> {
+        self.sdp
+            .as_deref()
+            .map(crate::api::streams::offered_streams)
+            .unwrap_or_default()
+    }
+
+    /// Accept the call answering several audio m-lines of the offer, each on
+    /// its own RTP port, and return the [`SessionHandle`] of the dialog.
+    ///
+    /// Every [`StreamAnswer`](crate::api::streams::StreamAnswer) answers one
+    /// [`OfferedStream`](crate::api::streams::OfferedStream) under a label that
+    /// is echoed as `a=label` and selects the stream in
+    /// [`SessionHandle::stream_audio_sender`]. Audio m-lines without an answer,
+    /// and non-audio or non-plain-RTP ones, are rejected with port 0. The first
+    /// audio m-line must be answered: it is the dialog's primary stream, which
+    /// negotiates exactly as with [`accept`](Self::accept). The other streams
+    /// are plain RTP/AVP with PCMU or PCMA.
+    ///
+    /// Send-only streams are fed through
+    /// [`SessionHandle::stream_audio_sender`]; receiving on the extra streams
+    /// is not supported. A later re-INVITE renegotiates the primary stream
+    /// only.
+    ///
+    /// # Errors
+    ///
+    /// [`SessionError::InvalidInput`] when the answers do not fit the offer
+    /// (unknown or repeated index, duplicate or invalid label, a direction that
+    /// is not a legal reply, or the primary stream left out). The call is
+    /// consumed, so it is rejected as any dropped unresolved [`IncomingCall`]
+    /// is.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,no_run
+    /// # async fn example(incoming: rvoip_sip::IncomingCall) -> rvoip_sip::Result<()> {
+    /// use rvoip_sip::{StreamAnswer, StreamDirection};
+    /// let answers = incoming
+    ///     .offered_streams()
+    ///     .into_iter()
+    ///     .filter_map(|s| Some(StreamAnswer {
+    ///         index: s.index,
+    ///         label: s.label?,
+    ///         direction: StreamDirection::SendOnly,
+    ///     }))
+    ///     .collect();
+    /// let call = incoming.accept_streams(answers).await?;
+    /// let caller = call.stream_audio_sender("caller").await?;
+    /// # let _ = caller;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn accept_streams(
+        mut self,
+        answers: Vec<crate::api::streams::StreamAnswer>,
+    ) -> Result<SessionHandle> {
+        crate::api::streams::validate_answers(&self.offered_streams(), &answers)?;
+        if self.coordinator.fast_auto_accept_incoming_calls() {
+            return Err(SessionError::InvalidTransition(
+                "accept_streams cannot answer a call the endpoint already auto-accepted"
+                    .to_string(),
+            ));
+        }
+        let lifecycle_handle = self.lifecycle_handle.clone().ok_or_else(|| {
+            SessionError::SessionNotFound(format!(
+                "Incoming call {} has no exact lifecycle authority",
+                self.call_id
+            ))
+        })?;
+        self.resolved = true;
+        self.coordinator
+            .accept_call_with_streams(&self.call_id, &lifecycle_handle, answers)
+            .await?;
+        Ok(SessionHandle::new_exact(
+            self.call_id.clone(),
+            self.coordinator.clone(),
+            lifecycle_handle,
+        ))
+    }
+
     /// Send a reliable 183 Session Progress with early-media SDP (RFC 3262).
     ///
     /// Does NOT consume the call — you still need to call [`accept()`] or

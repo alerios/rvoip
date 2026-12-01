@@ -3053,6 +3053,16 @@ pub(crate) async fn execute_action(
                     channels: config.channels,
                     fmtp: config.negotiated_fmtp.clone(),
                 };
+                // `accept_streams`: answer the offer's other audio m-lines
+                // too. Absent for every ordinary call, so the negotiated
+                // answer is used as generated.
+                let local_sdp = if let Some(answers) = session.pending_stream_answers.take() {
+                    media_adapter
+                        .extend_answer_for_streams(session, &remote_sdp, &local_sdp, &answers)
+                        .await?
+                } else {
+                    local_sdp
+                };
                 session.local_sdp = Some(local_sdp);
                 session.set_negotiated_config(session_config, config.payload_type);
                 session.local_media_direction = config.local_direction;

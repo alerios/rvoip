@@ -274,6 +274,26 @@ impl StateMachineHelpers {
         Ok(())
     }
 
+    /// Accept answering several labelled audio m-lines (`accept_streams`).
+    /// The answer SDP is negotiated from the stored offer and then extended
+    /// with the per-stream m-lines by `Action::GenerateLocalSDP`.
+    pub(crate) async fn accept_call_with_streams(
+        &self,
+        session_id: &SessionId,
+        handle: &SessionRegistryHandle,
+        answers: Vec<crate::api::streams::StreamAnswer>,
+    ) -> Result<()> {
+        if handle.session_id() != session_id {
+            return Err(SessionError::InvalidInput(
+                "response lifecycle handle does not match its session".to_string(),
+            ));
+        }
+        self.state_machine
+            .process_accept_streams_exact(handle, answers)
+            .await?;
+        Ok(())
+    }
+
     /// Send a reliable 183 Session Progress with SDP (RFC 3262 early media).
     /// If `sdp` is `Some(_)`, the caller's SDP is sent verbatim. If `None`,
     /// the SDP answer is negotiated from the stored remote offer.

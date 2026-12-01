@@ -215,6 +215,9 @@ pub struct SessionStateCold {
     /// by `ProvisionalBuilder`, whose public API accepts any 1xx while the
     /// retained YAML early-media rows intentionally default to 183.
     pub(crate) pending_response_status_override: Option<u16>,
+    /// Per-stream answers for the next UAS answer SDP (`accept_streams`).
+    /// Consumed by `Action::GenerateLocalSDP`; `None` for every ordinary call.
+    pub(crate) pending_stream_answers: Option<Vec<crate::api::streams::StreamAnswer>>,
     pub redirect_response_status: Option<u16>,
     pub redirect_response_contacts: Vec<String>,
     pub early_media_sdp: Option<String>,
@@ -1114,6 +1117,7 @@ impl SessionState {
                 reject_reason: None,
                 reject_response_extras: None,
                 pending_response_status_override: None,
+                pending_stream_answers: None,
                 redirect_response_status: None,
                 redirect_response_contacts: Vec::new(),
                 early_media_sdp: None,
@@ -1455,6 +1459,7 @@ impl SessionState {
         let cold = Arc::make_mut(&mut self.cold);
         cold.reject_response_extras = None;
         cold.pending_response_status_override = None;
+        cold.pending_stream_answers = None;
     }
 
     /// Create with history tracking enabled

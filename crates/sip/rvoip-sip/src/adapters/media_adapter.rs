@@ -1059,6 +1059,40 @@ pub(crate) fn build_port_zero_rejection_sdp(
     Ok(session.to_string())
 }
 
+/// Echo the stream label and apply the planned direction to an answer m-line.
+fn label_and_direct(
+    mut media: rvoip_sip_core::types::sdp::MediaDescription,
+    planned: &crate::api::streams::StreamAnswer,
+) -> rvoip_sip_core::types::sdp::MediaDescription {
+    media.generic_attributes.retain(|attribute| {
+        !matches!(attribute, ParsedAttribute::Direction(_))
+            && !matches!(attribute, ParsedAttribute::Value(key, _) if key.eq_ignore_ascii_case("label"))
+    });
+    media.direction = Some(planned.direction.into());
+    media.generic_attributes.push(ParsedAttribute::Value(
+        "label".to_string(),
+        planned.label.clone(),
+    ));
+    media
+}
+
+/// The port-0 answer to an offered m-line (RFC 3264 6): media type and
+/// protocol echoed, one format kept so validators accept the line.
+fn rejected_media(
+    offered: &rvoip_sip_core::types::sdp::MediaDescription,
+) -> rvoip_sip_core::types::sdp::MediaDescription {
+    rvoip_sip_core::types::sdp::MediaDescription::new(
+        offered.media.clone(),
+        0,
+        offered.protocol.clone(),
+        vec![offered
+            .formats
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "0".to_string())],
+    )
+}
+
 fn unsupported_media_facade(operation: &str) -> SessionError {
     SessionError::InvalidTransition(format!(
         "{operation} is not backed by a media-core implementation; refusing to report fabricated success"
@@ -1258,6 +1292,27 @@ impl Drop for MediaCreateReservationGuard {
     }
 }
 
+/// One labelled stream of a multi-stream call: the media-core session that
+/// carries it (the dialog's primary session for the first stream).
+#[derive(Clone)]
+struct StreamEntry {
+    label: String,
+    dialog_id: DialogId,
+}
+
+/// Stop the extra single-stream sessions a multi-stream primary owns.
+async fn stop_stream_children(
+    controller: &MediaSessionController,
+    entries: &DashMap<DialogId, Arc<Vec<StreamEntry>>>,
+    primary: &DialogId,
+) {
+    if let Some((_, list)) = entries.remove(primary) {
+        for entry in list.iter().filter(|entry| &entry.dialog_id != primary) {
+            let _ = controller.stop_media(&entry.dialog_id).await;
+        }
+    }
+}
+
 /// Exact ownership of one media-core allocation and its canonical association.
 ///
 /// The lifecycle authority retains this resource across caller cancellation.
@@ -1273,6 +1328,7 @@ struct MediaSessionResource {
     core_media_allocated: bool,
     create_reservations: Arc<DashMap<SessionId, SessionRegistryHandle>>,
     bindings: Arc<DashMap<SessionId, MediaSessionBinding>>,
+    stream_entries: Arc<DashMap<DialogId, Arc<Vec<StreamEntry>>>>,
     media_sessions: Arc<DashMap<SessionId, MediaSessionInfo>>,
     audio_receivers: Arc<DashMap<SessionId, mpsc::Sender<AudioFrame>>>,
     cleanup_attempt_total: Arc<AtomicU64>,
@@ -1389,6 +1445,7 @@ impl MediaSessionResource {
             core_media_allocated: adapter.signaling_only_local_port().is_none(),
             create_reservations: Arc::clone(&adapter.media_create_reservations),
             bindings: Arc::clone(&adapter.media_resources),
+            stream_entries: Arc::clone(&adapter.stream_entries),
             media_sessions: Arc::clone(&adapter.media_sessions),
             audio_receivers: Arc::clone(&adapter.audio_receivers),
             cleanup_attempt_total: Arc::clone(&adapter.cleanup_attempt_total),
@@ -1435,6 +1492,8 @@ impl MediaSessionResource {
                         .stop_media(&self.dialog_id)
                         .await
                         .map_err(|_| ManagedResourceReleaseError::new("media-stop-failed"))?;
+                    stop_stream_children(&self.controller, &self.stream_entries, &self.dialog_id)
+                        .await;
                 }
 
                 if self
@@ -1566,6 +1625,12 @@ pub struct MediaAdapter {
     /// Exact lifecycle binding for the managed media resource. Values retain
     /// a weak reference because the authority is the resource owner.
     media_resources: Arc<DashMap<SessionId, MediaSessionBinding>>,
+
+    /// Labelled streams of multi-stream calls (`IncomingCall::accept_streams`),
+    /// keyed by the dialog's primary media dialog. Every extra stream is a
+    /// single-stream media-core session of its own, owned by the primary and
+    /// stopped with it. Empty for every ordinary call.
+    stream_entries: Arc<DashMap<DialogId, Arc<Vec<StreamEntry>>>>,
 
     /// Store media session info for SDP generation
     media_sessions: Arc<DashMap<SessionId, MediaSessionInfo>>,
@@ -1808,6 +1873,7 @@ impl MediaAdapter {
             store,
             media_create_reservations: Arc::new(DashMap::new()),
             media_resources: Arc::new(DashMap::new()),
+            stream_entries: Arc::new(DashMap::new()),
             media_sessions: Arc::new(DashMap::new()),
             audio_receivers: Arc::new(DashMap::new()),
             session_create_attempt_total: Arc::new(AtomicU64::new(0)),
@@ -4610,6 +4676,224 @@ impl MediaAdapter {
         Ok(())
     }
 
+    // ===== Multi-stream answers (`IncomingCall::accept_streams`) =====
+
+    /// Extend the single-stream `answer` the normal negotiation produced for
+    /// `offer` with the other audio m-lines `plan` accepts.
+    ///
+    /// The first audio m-line keeps the negotiated answer (relabelled and
+    /// given the planned direction); every other planned audio m-line gets a
+    /// media-core session of its own, plain RTP/AVP with the first offered
+    /// PCMU or PCMA; everything else is rejected with port 0 (RFC 3264 6).
+    pub(crate) async fn extend_answer_for_streams(
+        &self,
+        session: &SessionState,
+        offer: &str,
+        answer: &str,
+        plan: &[crate::api::streams::StreamAnswer],
+    ) -> Result<String> {
+        if self.signaling_only_local_port().is_some() {
+            return Err(SessionError::InvalidTransition(
+                "multi-stream answers need media-core allocation".to_string(),
+            ));
+        }
+        let offer = SdpSession::from_str(offer)
+            .map_err(|_| bounded_sdp_failure("remote-offer", "syntax"))?;
+        let mut answer = SdpSession::from_str(answer)
+            .map_err(|_| bounded_sdp_failure("answer-build", "syntax"))?;
+        let primary_dialog = session.media_session_id.clone().ok_or_else(|| {
+            SessionError::InvalidTransition("multi-stream answer without media".to_string())
+        })?;
+        let primary_index = offer
+            .media_descriptions
+            .iter()
+            .position(|media| media.media.eq_ignore_ascii_case("audio"))
+            .ok_or_else(|| bounded_sdp_failure("remote-offer", "no-audio"))?;
+        let primary_answer = answer
+            .media_descriptions
+            .first()
+            .cloned()
+            .ok_or_else(|| bounded_sdp_failure("answer-build", "no-media"))?;
+        let session_connection = answer
+            .connection_info
+            .clone()
+            .or_else(|| primary_answer.connection_info.clone());
+
+        let mut sections = Vec::with_capacity(offer.media_descriptions.len());
+        let mut entries: Vec<StreamEntry> = Vec::new();
+        let mut started: Vec<DialogId> = Vec::new();
+        for (index, offered) in offer.media_descriptions.iter().enumerate() {
+            let planned = plan.iter().find(|planned| planned.index == index);
+            let section = match planned {
+                Some(planned) if index == primary_index => {
+                    entries.push(StreamEntry {
+                        label: planned.label.clone(),
+                        dialog_id: primary_dialog.clone(),
+                    });
+                    Some(label_and_direct(primary_answer.clone(), planned))
+                }
+                Some(planned) => {
+                    match self
+                        .start_extra_stream(&primary_dialog, index, &offer, offered, planned)
+                        .await
+                    {
+                        Ok(Some((child, mut media))) => {
+                            if media.connection_info.is_none() {
+                                media.connection_info = session_connection.clone();
+                                if let Some(connection) = session_connection.clone() {
+                                    media.connection_infos = vec![connection];
+                                }
+                            }
+                            started.push(child.clone());
+                            entries.push(StreamEntry {
+                                label: planned.label.clone(),
+                                dialog_id: child,
+                            });
+                            Some(media)
+                        }
+                        Ok(None) => None,
+                        Err(error) => {
+                            for child in started {
+                                let _ = self.controller.stop_media(&child).await;
+                            }
+                            return Err(error);
+                        }
+                    }
+                }
+                None => None,
+            };
+            sections.push(section.unwrap_or_else(|| rejected_media(offered)));
+        }
+        answer.media_descriptions = sections;
+        if answer.connection_info.is_none() {
+            answer.connection_info = session_connection;
+        }
+        self.stream_entries
+            .insert(primary_dialog, Arc::new(entries));
+        Ok(answer.to_string())
+    }
+
+    /// Start the media-core session of one extra stream and describe it for
+    /// the answer. `Ok(None)` rejects the stream (port 0): the offerer already
+    /// rejected it, it is not plain RTP/AVP, or it offers neither PCMU nor PCMA.
+    async fn start_extra_stream(
+        &self,
+        primary: &DialogId,
+        index: usize,
+        offer: &SdpSession,
+        offered: &rvoip_sip_core::types::sdp::MediaDescription,
+        planned: &crate::api::streams::StreamAnswer,
+    ) -> Result<Option<(DialogId, rvoip_sip_core::types::sdp::MediaDescription)>> {
+        if !offered.media.eq_ignore_ascii_case("audio")
+            || offered.port == 0
+            || !offered.protocol.eq_ignore_ascii_case("RTP/AVP")
+        {
+            return Ok(None);
+        }
+        let Some((payload_type, codec)) =
+            offered
+                .formats
+                .iter()
+                .find_map(|format| match format.parse::<u8>().ok()? {
+                    0 => Some((0u8, "PCMU")),
+                    8 => Some((8u8, "PCMA")),
+                    _ => None,
+                })
+        else {
+            return Ok(None);
+        };
+        let remote_ip = offered
+            .connection_info
+            .as_ref()
+            .or(offer.connection_info.as_ref())
+            .and_then(|connection| connection.connection_address.parse::<IpAddr>().ok());
+        let Some(remote_ip) = remote_ip else {
+            return Ok(None);
+        };
+        let child = DialogId::new(format!("{primary}-s{index}"));
+        let media_config = MediaConfig {
+            local_addr: SocketAddr::new(self.local_ip, 0),
+            remote_addr: Some(SocketAddr::new(remote_ip, offered.port)),
+            preferred_codec: Some(codec.to_string()),
+            parameters: std::collections::HashMap::new(),
+        };
+        self.controller
+            .start_media(child.clone(), media_config)
+            .await
+            .map_err(|_| {
+                SessionError::MediaError("Failed to start media session (class=media-core)".into())
+            })?;
+        let port = match self
+            .controller
+            .get_session_info(&child)
+            .await
+            .and_then(|info| info.rtp_port)
+        {
+            Some(port) => port,
+            None => {
+                let _ = self.controller.stop_media(&child).await;
+                return Err(SessionError::MediaError(
+                    "Media session disappeared during allocation".to_string(),
+                ));
+            }
+        };
+        let mut media = rvoip_sip_core::types::sdp::MediaDescription::new(
+            "audio",
+            port,
+            "RTP/AVP",
+            vec![payload_type.to_string()],
+        );
+        media.generic_attributes.push(ParsedAttribute::RtpMap(
+            rvoip_sip_core::types::sdp::RtpMapAttribute {
+                payload_type,
+                encoding_name: codec.to_string(),
+                clock_rate: 8000,
+                encoding_params: None,
+            },
+        ));
+        media.ptime = Some(20);
+        Ok(Some((child.clone(), label_and_direct(media, planned))))
+    }
+
+    /// The media-core session behind the stream a multi-stream call answered
+    /// under `label`.
+    pub(crate) fn stream_dialog_exact(
+        &self,
+        handle: &SessionRegistryHandle,
+        label: &str,
+    ) -> Option<DialogId> {
+        let exact = self.media_for_handle_exact(handle)?;
+        let entries = self.stream_entries.get(&exact.dialog_id)?;
+        entries
+            .iter()
+            .find(|entry| entry.label == label)
+            .map(|entry| entry.dialog_id.clone())
+    }
+
+    /// Send one frame on the labelled stream of a multi-stream call.
+    pub(crate) async fn send_stream_audio_frame_exact(
+        &self,
+        handle: &SessionRegistryHandle,
+        label: &str,
+        audio_frame: AudioFrame,
+    ) -> Result<()> {
+        let target = self.stream_dialog_exact(handle, label).ok_or_else(|| {
+            SessionError::SessionNotFound(format!(
+                "No stream `{label}` on session {}",
+                handle.session_id().0
+            ))
+        })?;
+        self.audio_send_frames_total.fetch_add(1, Ordering::Relaxed);
+        self.audio_send_samples_total
+            .fetch_add(audio_frame.samples.len() as u64, Ordering::Relaxed);
+        self.controller
+            .encode_and_send_audio(&target, audio_frame)
+            .await
+            .map_err(|error| {
+                SessionError::MediaError(format!("Failed to send audio frame via RTP: {error}"))
+            })
+    }
+
     /// Send one frame through the exact media lifetime retained by a
     /// `SessionHandle`. No raw SessionId lookup or post-await TOCTOU check is
     /// involved.
@@ -5985,6 +6269,7 @@ impl MediaAdapter {
                     .await;
                 // media-core may already have released this exact allocation.
                 let _ = self.controller.stop_media(&dialog_id).await;
+                stop_stream_children(&self.controller, &self.stream_entries, &dialog_id).await;
             }
             if self
                 .media_sessions
@@ -6127,6 +6412,7 @@ impl MediaAdapter {
                 .await;
             // media-core may already have released this exact allocation.
             let _ = self.controller.stop_media(&dialog_id).await;
+            stop_stream_children(&self.controller, &self.stream_entries, &dialog_id).await;
         }
 
         self.store
@@ -6471,6 +6757,7 @@ impl Clone for MediaAdapter {
             store: self.store.clone(),
             media_create_reservations: self.media_create_reservations.clone(),
             media_resources: self.media_resources.clone(),
+            stream_entries: self.stream_entries.clone(),
             media_sessions: self.media_sessions.clone(),
             audio_receivers: self.audio_receivers.clone(),
             session_create_attempt_total: self.session_create_attempt_total.clone(),

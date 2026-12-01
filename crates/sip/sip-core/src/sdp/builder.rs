@@ -1098,6 +1098,14 @@ impl<P> MediaBuilder<P> {
         self
     }
 
+    /// Add a label attribute (RFC 4574, `a=label:<token>`)
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.media
+            .generic_attributes
+            .push(ParsedAttribute::Value("label".to_string(), label.into()));
+        self
+    }
+
     /// Add an rtcp-mux attribute
     pub fn rtcp_mux(mut self) -> Self {
         self.media.generic_attributes.push(ParsedAttribute::RtcpMux);

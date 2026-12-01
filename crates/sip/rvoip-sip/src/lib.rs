@@ -563,6 +563,8 @@ pub use api::audio::{
     AudioGenerationAdvance, AudioReceiver, AudioSendError, AudioSendMetrics, AudioSender,
     AudioStream,
 };
+// Multi-stream answers (`IncomingCall::accept_streams`).
+pub use api::streams::{OfferedStream, StreamAnswer, StreamDirection};
 // The PCM frame type carried by `AudioStream` (`SessionHandle::audio()`).
 // Re-exported so clients can construct frames (mic -> RTP) without taking a
 // direct dependency on `rvoip-media-core`.

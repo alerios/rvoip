@@ -12589,6 +12589,48 @@ impl UnifiedCoordinator {
         result
     }
 
+    /// Exact-lifetime accept answering several labelled audio m-lines.
+    pub(crate) async fn accept_call_with_streams(
+        &self,
+        session_id: &SessionId,
+        lifecycle_handle: &SessionRegistryHandle,
+        answers: Vec<crate::api::streams::StreamAnswer>,
+    ) -> Result<()> {
+        let result = self
+            .helpers
+            .accept_call_with_streams(session_id, lifecycle_handle, answers)
+            .await;
+        self.schedule_setup_teardown_timeout_exact_if_current(
+            lifecycle_handle,
+            SetupTeardownWatchdogKind::AcceptedCall,
+        )
+        .await;
+        result
+    }
+
+    /// Send one frame on a labelled stream of a multi-stream call.
+    pub(crate) async fn send_stream_audio_exact(
+        &self,
+        handle: &SessionRegistryHandle,
+        label: &str,
+        frame: AudioFrame,
+    ) -> Result<()> {
+        self.media_adapter
+            .send_stream_audio_frame_exact(handle, label, frame)
+            .await
+    }
+
+    /// Whether the call answered a stream under `label`.
+    pub(crate) fn has_stream_label_exact(
+        &self,
+        handle: &SessionRegistryHandle,
+        label: &str,
+    ) -> bool {
+        self.media_adapter
+            .stream_dialog_exact(handle, label)
+            .is_some()
+    }
+
     /// Hang up or cancel a call.
     ///
     /// Established calls send BYE. Ringing or early-media outbound calls send
