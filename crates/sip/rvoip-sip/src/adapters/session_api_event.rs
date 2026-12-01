@@ -107,7 +107,8 @@ pub(crate) fn sanitize_session_api_observation(
         crate::api::events::Event::InfoReceived { request, .. }
         | crate::api::events::Event::MessageReceived { request, .. }
         | crate::api::events::Event::OptionsReceived { request, .. }
-        | crate::api::events::Event::UpdateReceived { request, .. } => {
+        | crate::api::events::Event::UpdateReceived { request, .. }
+        | crate::api::events::Event::ReinviteReceived { request, .. } => {
             request.clear_response_capability()
         }
         crate::api::events::Event::IncomingRegister { register } => {

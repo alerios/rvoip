@@ -218,6 +218,9 @@ pub struct SessionStateCold {
     /// Per-stream answers for the next UAS answer SDP (`accept_streams`).
     /// Consumed by `Action::GenerateLocalSDP`; `None` for every ordinary call.
     pub(crate) pending_stream_answers: Option<Vec<crate::api::streams::StreamAnswer>>,
+    /// A body-less (late-offer) re-INVITE was answered with a fresh SDP offer
+    /// and the peer's SDP answer is awaited in the ACK.
+    pub(crate) late_offer_reinvite_pending: bool,
     pub redirect_response_status: Option<u16>,
     pub redirect_response_contacts: Vec<String>,
     pub early_media_sdp: Option<String>,
@@ -1118,6 +1121,7 @@ impl SessionState {
                 reject_response_extras: None,
                 pending_response_status_override: None,
                 pending_stream_answers: None,
+                late_offer_reinvite_pending: false,
                 redirect_response_status: None,
                 redirect_response_contacts: Vec::new(),
                 early_media_sdp: None,

@@ -1155,6 +1155,18 @@ transitions:
       - type: "ArmSessionRefreshTimer"
     description: "UAS answers incoming re-INVITE (hold/resume/renegotiation)"
 
+  # RFC 3261 §14.2 late-offer re-INVITE: the 200 OK carried our offer, so the
+  # peer's answer arrives in this ACK. The action is a no-op for every other
+  # ACK on an established dialog.
+  - role: "Both"
+    state: "Active"
+    event:
+      type: "DialogACK"
+    next_state: "Active"
+    actions:
+      - type: "ApplyReinviteAckAnswer"
+    description: "Apply a late-offer re-INVITE's SDP answer from the ACK"
+
   - role: "Both"
     state: "OnHold"
     event:

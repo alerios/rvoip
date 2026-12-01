@@ -623,6 +623,10 @@ pub enum Action {
     /// Any scheduled retry noops at wake-up because it revalidates the exact
     /// generation, pending kind, and attempt before dispatch.
     ClearPendingReinvite,
+    /// Apply the SDP answer carried by the ACK of a late-offer re-INVITE
+    /// (RFC 3261 §14.2): re-point the negotiated media. A no-op unless the
+    /// session answered a body-less re-INVITE with an offer.
+    ApplyReinviteAckAnswer,
 
     // Call control actions
     HoldCall,

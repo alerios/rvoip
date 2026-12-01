@@ -850,7 +850,7 @@ impl IncomingCall {
 /// The legacy map is protocol data despite being deprecated, so its keys must
 /// never be derived from `Debug`: diagnostic output is deliberately redacted
 /// and is free to change independently of RFC header spelling.
-fn legacy_header_key(name: &HeaderName) -> String {
+pub(crate) fn legacy_header_key(name: &HeaderName) -> String {
     name.canonical_wire_name().as_str().to_ascii_lowercase()
 }
 

@@ -1388,6 +1388,17 @@ pub trait CallHandler: Send + Sync + 'static {
     #[allow(unused_variables)]
     async fn on_update_received(&self, request: crate::api::incoming::IncomingRequest) {}
 
+    /// Inbound re-INVITE on an established dialog (offer-bearing or
+    /// late-offer). Informational: the state machine answers the re-INVITE
+    /// itself. `sdp` is `None` for a late-offer re-INVITE.
+    #[allow(unused_variables)]
+    async fn on_reinvite_received(
+        &self,
+        request: crate::api::incoming::IncomingRequest,
+        sdp: Option<String>,
+    ) {
+    }
+
     /// SIP_API_DESIGN_2 Phase D — typed inbound REGISTER hook
     /// (RFC 3261 §10). Registrar surfaces author the response via
     /// `register.accept_builder()` / `register.challenge_builder(..)` /
@@ -2664,6 +2675,15 @@ impl<H: CallHandler> CallbackPeer<H> {
                         lifecycle_handle.clone(),
                     );
                     handler.on_update_received(request).await;
+                }
+                Event::ReinviteReceived {
+                    mut request, sdp, ..
+                } => {
+                    request.set_coordinator_captured(
+                        coordinator.clone(),
+                        lifecycle_handle.clone(),
+                    );
+                    handler.on_reinvite_received(request, sdp).await;
                 }
                 Event::IncomingRegister { mut register } => {
                     register.set_coordinator(coordinator.clone());

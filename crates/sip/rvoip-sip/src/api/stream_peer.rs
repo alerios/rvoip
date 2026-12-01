@@ -127,7 +127,8 @@ fn attach_incoming_request_authority(
         Event::InfoReceived { request, .. }
         | Event::MessageReceived { request, .. }
         | Event::OptionsReceived { request, .. }
-        | Event::UpdateReceived { request, .. } => {
+        | Event::UpdateReceived { request, .. }
+        | Event::ReinviteReceived { request, .. } => {
             request.set_coordinator_captured(Arc::clone(coordinator), captured);
         }
         Event::IncomingRegister { register } => {

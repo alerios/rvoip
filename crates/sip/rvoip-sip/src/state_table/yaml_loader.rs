@@ -1011,6 +1011,7 @@ impl YamlTableLoader {
             "RetryWithContact" => Ok(Action::RetryWithContact),
             "ScheduleReinviteRetry" => Ok(Action::ScheduleReinviteRetry),
             "ClearPendingReinvite" => Ok(Action::ClearPendingReinvite),
+            "ApplyReinviteAckAnswer" => Ok(Action::ApplyReinviteAckAnswer),
             // SendCANCEL legacy variant deleted per Phase 5 — YAML now
             // emits SendCANCELWithOptions exclusively. Keep an alias so
             // historical YAML still parses for the duration of the

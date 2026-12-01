@@ -2560,6 +2560,29 @@ impl SessionCrossCrateEventHandler {
                         );
                     }
                 }
+                // Likewise surface a re-INVITE on an established dialog as
+                // `Event::ReinviteReceived` (offer-bearing or late-offer).
+                if method.eq_ignore_ascii_case("INVITE") {
+                    if let Some(incoming) = build_incoming_request_from_bytes(
+                        sid.clone(),
+                        raw_request.clone(),
+                        transport.clone(),
+                    ) {
+                        let headers = incoming
+                            .raw_request()
+                            .map(|request| legacy_headers_of(request))
+                            .unwrap_or_default();
+                        self.app_event_publisher.publish_exact(
+                            handle,
+                            crate::api::events::Event::ReinviteReceived {
+                                call_id: sid.clone(),
+                                headers,
+                                sdp: sdp.clone(),
+                                request: incoming,
+                            },
+                        );
+                    }
+                }
                 self.handle_reinvite_received_parts(
                     handle,
                     sdp.clone(),
@@ -6882,7 +6905,13 @@ impl SessionCrossCrateEventHandler {
             .get_session_snapshot_exact(handle)
             .map_err(|error| anyhow::anyhow!(error.to_string()))?
             .sdp_negotiated;
-        let process_result = if delayed_offer_answer {
+        let late_offer_reinvite_answer = self
+            .state_machine
+            .store
+            .get_session_snapshot_exact(handle)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?
+            .late_offer_reinvite_pending;
+        let process_result = if delayed_offer_answer || late_offer_reinvite_answer {
             self.state_machine
                 .process_event_with_remote_sdp_exact(handle, EventType::DialogACK, sdp_answer)
                 .await
@@ -7203,6 +7232,26 @@ fn derive_inbound_response_state_input(
 /// when the bytes are missing or unparseable; callers treat that as
 /// "skip the typed event surface" rather than failing the bus
 /// delivery.
+/// All headers of `request`, keyed like `IncomingCall::headers` (lower-cased
+/// name; first occurrence wins).
+fn legacy_headers_of(
+    request: &rvoip_sip_core::Request,
+) -> std::collections::HashMap<String, String> {
+    let mut headers = std::collections::HashMap::new();
+    for header in &request.headers {
+        let key = crate::api::incoming::legacy_header_key(&header.name());
+        headers.entry(key).or_insert_with(|| {
+            let text = header.to_string();
+            // `TypedHeader` renders as `Name: value`; keep only the value.
+            match text.split_once(':') {
+                Some((_, value)) => value.trim().to_string(),
+                None => text,
+            }
+        });
+    }
+    headers
+}
+
 fn build_incoming_request_from_bytes(
     call_id: SessionId,
     raw_request: Option<bytes::Bytes>,

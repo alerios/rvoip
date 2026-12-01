@@ -812,6 +812,30 @@ pub enum Event {
         request: crate::api::incoming::IncomingRequest,
     },
 
+    /// Inbound re-INVITE on an established dialog (RFC 3261 §14.2),
+    /// offer-bearing or body-less (late offer, RFC 3261 §14.2 / RFC 3264).
+    ///
+    /// This is a notification: the state machine still answers the
+    /// re-INVITE itself, the application is informed and is not required to
+    /// respond. Subscribe to read request headers (for example custom `X-*`
+    /// hints that accompany a handover) and the offered SDP.
+    ///
+    /// For a late-offer re-INVITE `sdp` is `None`; the peer's answer arrives
+    /// in the ACK and is applied to the call's media automatically.
+    ReinviteReceived {
+        /// Session identifier for the dialog that received the re-INVITE.
+        call_id: CallId,
+        /// All request headers: lower-cased header name to the value of its
+        /// first occurrence. For repeated headers or typed access use
+        /// `request`.
+        headers: std::collections::HashMap<String, String>,
+        /// The SDP offer carried by the re-INVITE, or `None` for a late-offer
+        /// re-INVITE.
+        sdp: Option<String>,
+        /// Typed `IncomingRequest` view of the re-INVITE.
+        request: crate::api::incoming::IncomingRequest,
+    },
+
     /// SIP_API_DESIGN_2 Phase D — inbound REGISTER (RFC 3261 §10).
     /// Surfaces the typed `IncomingRegister` view so registrar
     /// applications can author the response via `accept_builder` /
@@ -1249,6 +1273,11 @@ impl std::fmt::Debug for Event {
                 .debug_tuple("UpdateReceived")
                 .field(request)
                 .finish(),
+            Self::ReinviteReceived { request, sdp, .. } => formatter
+                .debug_struct("ReinviteReceived")
+                .field("request", request)
+                .field("has_sdp", &sdp.is_some())
+                .finish(),
             Self::IncomingRegister { register } => formatter
                 .debug_tuple("IncomingRegister")
                 .field(register)
@@ -1402,7 +1431,8 @@ impl Event {
             | Event::CallFailedDetailed(r) => Some(&r.call_id),
             Event::InfoReceived { call_id, .. }
             | Event::MessageReceived { call_id, .. }
-            | Event::UpdateReceived { call_id, .. } => Some(call_id),
+            | Event::UpdateReceived { call_id, .. }
+            | Event::ReinviteReceived { call_id, .. } => Some(call_id),
             Event::OptionsReceived { call_id, .. } => call_id.as_ref(),
             // Registration events don't have call_id
             Event::RegistrationSuccess { .. }
@@ -1433,6 +1463,7 @@ impl Event {
                 | Event::MessageReceived { .. }
                 | Event::OptionsReceived { .. }
                 | Event::UpdateReceived { .. }
+                | Event::ReinviteReceived { .. }
         )
     }
 

@@ -2548,6 +2548,66 @@ pub(crate) async fn execute_action(
                 session.session_id
             );
         }
+        Action::ApplyReinviteAckAnswer => {
+            if !session.late_offer_reinvite_pending {
+                return Ok(ActionOutcome::default());
+            }
+            session.late_offer_reinvite_pending = false;
+            // An ACK that cannot be applied never tears the call down: keep
+            // the previous media and say why.
+            let answer = session
+                .remote_sdp
+                .clone()
+                .filter(|sdp| !sdp.trim().is_empty());
+            let Some(answer) = answer else {
+                warn!(
+                    "late-offer re-INVITE on session {}: the ACK carried no SDP answer (RFC 3264 violation by the peer); keeping the previous media",
+                    session.session_id
+                );
+                rollback_reinvite_with_media(session, media_adapter);
+                return Ok(ActionOutcome::default());
+            };
+            let applied = async {
+                let config = media_adapter
+                    .negotiate_sdp_as_uac_lane_owned(session, &answer)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                media_adapter
+                    .commit_staged_media_negotiation_lane_owned(session)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok::<_, String>(config)
+            }
+            .await;
+            match applied {
+                Ok(config) => {
+                    let session_config = crate::session_store::state::NegotiatedConfig {
+                        local_addr: config.local_addr,
+                        remote_addr: config.remote_addr,
+                        codec: config.codec,
+                        sample_rate: config.clock_rate,
+                        channels: config.channels,
+                        fmtp: config.negotiated_fmtp.clone(),
+                    };
+                    session.set_negotiated_config(session_config, config.payload_type);
+                    session.local_media_direction = config.local_direction;
+                    session.remote_media_direction = config.remote_direction;
+                    session.sdp_negotiated = true;
+                    commit_reinvite_local_sdp(session);
+                    info!(
+                        "late-offer re-INVITE on session {}: applied the ACK's SDP answer, remote media is now {}",
+                        session.session_id, config.remote_addr
+                    );
+                }
+                Err(error) => {
+                    warn!(
+                        "late-offer re-INVITE on session {}: the ACK's SDP answer was unusable ({}); keeping the previous media",
+                        session.session_id, error
+                    );
+                    rollback_reinvite_with_media(session, media_adapter);
+                }
+            }
+        }
         Action::ScheduleReinviteRetry => {
             // RFC 3261 §14.1 — glare avoidance. The "owner" of the Call-ID
             // (the UAC that originated the dialog) waits 2.1–4.0 s; the
@@ -3026,6 +3086,29 @@ pub(crate) async fn execute_action(
             if matches!(triggering_event, EventType::UpdateReceived { sdp: None }) {
                 info!(
                     "Action::NegotiateSDPAsUAS for session {}: SDP-less UPDATE refresh",
+                    session.session_id
+                );
+                guard.finish_success();
+                return Ok(ActionOutcome::default());
+            }
+            // RFC 3261 §14.2 late-offer re-INVITE on an established call: the
+            // 200 OK must carry our offer; the peer's answer comes in the ACK
+            // (`ApplyReinviteAckAnswer`). Nothing is staged or committed yet,
+            // so the current media keeps flowing until the answer arrives.
+            if matches!(triggering_event, EventType::ReinviteReceived { sdp: None })
+                && session.call_state == crate::types::CallState::Active
+                && session.sdp_negotiated
+                && session.local_sdp.is_some()
+                && session.pending_offer_answer.is_none()
+            {
+                let direction = session.local_media_direction;
+                let offer = media_adapter
+                    .generate_local_sdp_offer_lane_owned(session, direction)
+                    .await?;
+                begin_reinvite_offer(session, offer)?;
+                session.late_offer_reinvite_pending = true;
+                info!(
+                    "Action::NegotiateSDPAsUAS for session {}: late-offer re-INVITE, answering with a fresh offer",
                     session.session_id
                 );
                 guard.finish_success();
