@@ -1300,28 +1300,7 @@ impl SessionHandle {
     /// ```
     pub async fn audio(&self) -> Result<AudioStream> {
         let lifecycle_handle = self.exact_lifecycle_handle()?;
-        let authority = self.coordinator.helpers.state_machine.store.authority();
-        let cancellation = {
-            // OperationGuard is deliberately !Send. Keep it in a lexical
-            // pre-await scope while capturing only the generation-qualified
-            // cancellation receiver needed by the spawned audio pumps.
-            let cancellation_guard = authority
-                .try_operation_exact(lifecycle_handle.key(), SessionOperationKind::Media)
-                .map_err(|error| {
-                    SessionError::SessionNotFound(format!(
-                        "Session {} is no longer the current media lifetime: {error}",
-                        self.call_id
-                    ))
-                })?;
-            let cancellation = cancellation_guard.cancellation().ok_or_else(|| {
-                SessionError::InvalidTransition(format!(
-                    "Session {} has no lifecycle cancellation signal",
-                    self.call_id
-                ))
-            })?;
-            cancellation_guard.finish_rollback();
-            cancellation
-        };
+        let cancellation = self.media_cancellation(&lifecycle_handle)?;
 
         // Subscribe to receive audio frames from media layer
         let mut subscriber = self
@@ -1351,69 +1330,13 @@ impl SessionHandle {
         });
 
         // Create a channel for sending frames to the media layer
-        let coordinator = self.coordinator.clone();
-        let call_id = self.call_id.clone();
-        let send_handle = lifecycle_handle.clone();
-        let mut send_cancellation = cancellation;
-        let (send_tx, mut send_rx) = AudioSender::channel(AUDIO_SEND_PENDING_FRAMES);
-        let send_failure = send_tx.failure_slot();
-        let mut send_generation = send_rx.generation_changes();
-        tokio::spawn(async move {
-            loop {
-                let delivery = tokio::select! {
-                    biased;
-                    changed = send_cancellation.changed() => {
-                        if changed.is_err() || *send_cancellation.borrow() {
-                            break;
-                        }
-                        continue;
-                    }
-                    delivery = send_rx.recv() => delivery,
-                };
-                let Some(mut delivery) = delivery else {
-                    break;
-                };
-                let accepted_generation = *send_generation.borrow_and_update();
-                if send_rx.is_closed() {
-                    break;
-                }
-                if delivery.generation() != accepted_generation {
-                    continue;
-                }
-                let frame = delivery.take();
-                tokio::select! {
-                    biased;
-                    changed = send_cancellation.changed() => {
-                        if changed.is_err() || *send_cancellation.borrow() {
-                            break;
-                        }
-                    }
-                    changed = send_generation.changed() => {
-                        if changed.is_err() || send_rx.is_closed() {
-                            break;
-                        }
-                    }
-                    result = coordinator.send_audio_exact(&send_handle, frame) => {
-                        // Frames sent before DTLS-SRTP keys exist come back
-                        // Ok (the media layer drops them), so an error here
-                        // is fatal for this stream. Record it before the
-                        // queue closes so the application's next send
-                        // reports it instead of a bare "closed".
-                        if let Err(error) = result {
-                            tracing::warn!(
-                                call_id = %call_id,
-                                "audio send stream stopped; the call can no longer send audio: {error}"
-                            );
-                            send_failure.record(format!(
-                                "the call can no longer send audio: {error}"
-                            ));
-                            break;
-                        }
-                        delivery.mark_submitted();
-                    }
-                }
-            }
-        });
+        let send_tx = spawn_audio_send_pump(
+            self.coordinator.clone(),
+            self.call_id.clone(),
+            lifecycle_handle,
+            cancellation,
+            AudioSendTarget::Call,
+        );
 
         Ok(AudioStream::new(send_tx, AudioReceiver::new(recv_rx)))
     }
@@ -1451,85 +1374,42 @@ impl SessionHandle {
                 self.call_id
             )));
         }
+        let cancellation = self.media_cancellation(&lifecycle_handle)?;
+        Ok(spawn_audio_send_pump(
+            self.coordinator.clone(),
+            self.call_id.clone(),
+            lifecycle_handle,
+            cancellation,
+            AudioSendTarget::Stream(label.to_string()),
+        ))
+    }
+
+    /// Takes the generation-qualified cancellation receiver for this call's
+    /// current media lifetime.
+    ///
+    /// `OperationGuard` is deliberately `!Send`, so it is confined to this
+    /// synchronous scope and only the cancellation receiver escapes.
+    fn media_cancellation(
+        &self,
+        lifecycle_handle: &SessionRegistryHandle,
+    ) -> Result<tokio::sync::watch::Receiver<bool>> {
         let authority = self.coordinator.helpers.state_machine.store.authority();
-        let mut send_cancellation = {
-            let cancellation_guard = authority
-                .try_operation_exact(lifecycle_handle.key(), SessionOperationKind::Media)
-                .map_err(|error| {
-                    SessionError::SessionNotFound(format!(
-                        "Session {} is no longer the current media lifetime: {error}",
-                        self.call_id
-                    ))
-                })?;
-            let cancellation = cancellation_guard.cancellation().ok_or_else(|| {
-                SessionError::InvalidTransition(format!(
-                    "Session {} has no lifecycle cancellation signal",
+        let cancellation_guard = authority
+            .try_operation_exact(lifecycle_handle.key(), SessionOperationKind::Media)
+            .map_err(|error| {
+                SessionError::SessionNotFound(format!(
+                    "Session {} is no longer the current media lifetime: {error}",
                     self.call_id
                 ))
             })?;
-            cancellation_guard.finish_rollback();
-            cancellation
-        };
-
-        let coordinator = self.coordinator.clone();
-        let call_id = self.call_id.clone();
-        let label = label.to_string();
-        let (send_tx, mut send_rx) = AudioSender::channel(AUDIO_SEND_PENDING_FRAMES);
-        let send_failure = send_tx.failure_slot();
-        let mut send_generation = send_rx.generation_changes();
-        tokio::spawn(async move {
-            loop {
-                let delivery = tokio::select! {
-                    biased;
-                    changed = send_cancellation.changed() => {
-                        if changed.is_err() || *send_cancellation.borrow() {
-                            break;
-                        }
-                        continue;
-                    }
-                    delivery = send_rx.recv() => delivery,
-                };
-                let Some(mut delivery) = delivery else {
-                    break;
-                };
-                let accepted_generation = *send_generation.borrow_and_update();
-                if send_rx.is_closed() {
-                    break;
-                }
-                if delivery.generation() != accepted_generation {
-                    continue;
-                }
-                let frame = delivery.take();
-                tokio::select! {
-                    biased;
-                    changed = send_cancellation.changed() => {
-                        if changed.is_err() || *send_cancellation.borrow() {
-                            break;
-                        }
-                    }
-                    changed = send_generation.changed() => {
-                        if changed.is_err() || send_rx.is_closed() {
-                            break;
-                        }
-                    }
-                    result = coordinator.send_stream_audio_exact(&lifecycle_handle, &label, frame) => {
-                        if let Err(error) = result {
-                            tracing::warn!(
-                                call_id = %call_id,
-                                stream = %label,
-                                "audio send stream stopped; the stream can no longer send audio: {error}"
-                            );
-                            send_failure.record(format!(
-                                "the stream can no longer send audio: {error}"
-                            ));
-                            break;
-                        }
-                        delivery.mark_submitted();
-                    }
-                }
-            }
-        });
-        Ok(send_tx)
+        let cancellation = cancellation_guard.cancellation().ok_or_else(|| {
+            SessionError::InvalidTransition(format!(
+                "Session {} has no lifecycle cancellation signal",
+                self.call_id
+            ))
+        })?;
+        cancellation_guard.finish_rollback();
+        Ok(cancellation)
     }
 
     // ===== State / info =====
@@ -2132,6 +2012,96 @@ fn normalize_uri_for_match(uri: &str) -> String {
         .next()
         .unwrap_or(uri)
         .to_ascii_lowercase()
+}
+
+/// Where a send pump delivers its frames.
+enum AudioSendTarget {
+    /// The call's primary stream ([`SessionHandle::audio`]).
+    Call,
+    /// One labelled extra stream ([`SessionHandle::stream_audio_sender`]).
+    Stream(String),
+}
+
+/// Spawns the task that drains an [`AudioSender`] queue into the media layer.
+///
+/// Shared by [`SessionHandle::audio`] and [`SessionHandle::stream_audio_sender`]
+/// so both honour cancellation, generation changes and failure recording the
+/// same way.
+fn spawn_audio_send_pump(
+    coordinator: Arc<UnifiedCoordinator>,
+    call_id: CallId,
+    send_handle: SessionRegistryHandle,
+    mut send_cancellation: tokio::sync::watch::Receiver<bool>,
+    target: AudioSendTarget,
+) -> AudioSender {
+    let (send_tx, mut send_rx) = AudioSender::channel(AUDIO_SEND_PENDING_FRAMES);
+    let send_failure = send_tx.failure_slot();
+    let mut send_generation = send_rx.generation_changes();
+    tokio::spawn(async move {
+        loop {
+            let delivery = tokio::select! {
+                biased;
+                changed = send_cancellation.changed() => {
+                    if changed.is_err() || *send_cancellation.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                delivery = send_rx.recv() => delivery,
+            };
+            let Some(mut delivery) = delivery else {
+                break;
+            };
+            let accepted_generation = *send_generation.borrow_and_update();
+            if send_rx.is_closed() {
+                break;
+            }
+            if delivery.generation() != accepted_generation {
+                continue;
+            }
+            let frame = delivery.take();
+            tokio::select! {
+                biased;
+                changed = send_cancellation.changed() => {
+                    if changed.is_err() || *send_cancellation.borrow() {
+                        break;
+                    }
+                }
+                changed = send_generation.changed() => {
+                    if changed.is_err() || send_rx.is_closed() {
+                        break;
+                    }
+                }
+                result = async {
+                    match &target {
+                        AudioSendTarget::Call => coordinator.send_audio_exact(&send_handle, frame).await,
+                        AudioSendTarget::Stream(label) => {
+                            coordinator.send_stream_audio_exact(&send_handle, label, frame).await
+                        }
+                    }
+                } => {
+                    // Frames sent before DTLS-SRTP keys exist come back Ok
+                    // (the media layer drops them), so an error here is fatal
+                    // for this stream. Record it before the queue closes so
+                    // the application's next send reports it.
+                    if let Err(error) = result {
+                        let what = match &target {
+                            AudioSendTarget::Call => "the call".to_string(),
+                            AudioSendTarget::Stream(label) => format!("stream `{label}`"),
+                        };
+                        tracing::warn!(
+                            call_id = %call_id,
+                            "audio send stream stopped; {what} can no longer send audio: {error}"
+                        );
+                        send_failure.record(format!("{what} can no longer send audio: {error}"));
+                        break;
+                    }
+                    delivery.mark_submitted();
+                }
+            }
+        }
+    });
+    send_tx
 }
 
 #[cfg(test)]

@@ -37,7 +37,6 @@ use crate::sdp::attributes::extmap;
 use crate::sdp::attributes::fmtp::parse_fmtp;
 use crate::sdp::attributes::group;
 use crate::sdp::attributes::ice;
-use crate::sdp::attributes::label;
 use crate::sdp::attributes::mid;
 use crate::sdp::attributes::msid;
 use crate::sdp::attributes::ptime;
@@ -204,10 +203,10 @@ pub fn parse_attribute(value: &str) -> Result<ParsedAttribute> {
                 let mid_val = mid::parse_mid(val)?;
                 Ok(ParsedAttribute::Mid(mid_val))
             }
-            "label" => {
-                let label_val = label::parse_label(val)?;
-                Ok(ParsedAttribute::Value("label".to_string(), label_val))
-            }
+            // `label` (RFC 4574) is deliberately NOT validated here: inbound
+            // offers stay lenient and fall through to the generic
+            // `Value(name, raw)` arm below. Strictness lives in
+            // `label::parse_label`, used when we choose labels for answers.
             "msid" => {
                 let (stream_id, track_id) = msid::parse_msid(val)?;
                 Ok(ParsedAttribute::Msid(stream_id, track_id))
@@ -771,7 +770,16 @@ mod tests {
             parse_attribute("label:caller").unwrap(),
             ParsedAttribute::Value("label".to_string(), "caller".to_string())
         );
-        assert!(parse_attribute("label:").is_err());
+        // Inbound parsing is lenient: odd values are kept raw, not rejected.
+        assert_eq!(
+            parse_attribute("label:two words").unwrap(),
+            ParsedAttribute::Value("label".to_string(), "two words".to_string())
+        );
+        assert_eq!(
+            parse_attribute("label:caf\u{e9}").unwrap(),
+            ParsedAttribute::Value("label".to_string(), "caf\u{e9}".to_string())
+        );
+        assert!(parse_attribute("label:").is_ok());
     }
 
     #[test]

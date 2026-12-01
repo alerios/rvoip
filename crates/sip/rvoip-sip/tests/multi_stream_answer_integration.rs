@@ -149,6 +149,98 @@ impl Uac {
     }
 }
 
+impl Uac {
+    /// A UAC request inside the dialog `invite` established.
+    fn in_dialog(&self, method: &str, cseq: u32, branch: &str, answer: &Answer) -> String {
+        let sip_port = self.sip.local_addr().unwrap().port();
+        let contact = answer
+            .contact
+            .trim_matches(|c| c == '<' || c == '>')
+            .to_string();
+        format!(
+            "{method} {contact} SIP/2.0\r\n\
+             Via: SIP/2.0/UDP 127.0.0.1:{sip_port};branch={branch};rport\r\n\
+             From: <sip:uac@127.0.0.1>;tag=uactag\r\n\
+             To: {to}\r\n\
+             Call-ID: multi-stream-test\r\n\
+             CSeq: {cseq} {method}\r\n\
+             Max-Forwards: 70\r\n\
+             Content-Length: 0\r\n\r\n",
+            to = answer.to,
+        )
+    }
+
+    /// End the call from the UAC side and wait for the 200 to the BYE.
+    async fn bye(&self, answer: &Answer) {
+        let wire = self.in_dialog("BYE", 2, "z9hG4bK-multi-bye", answer);
+        self.sip
+            .send_to(wire.as_bytes(), self.server)
+            .await
+            .expect("send BYE");
+        tokio::time::timeout(DEADLINE, async {
+            let mut buf = vec![0u8; 65_535];
+            loop {
+                let (n, _) = self.sip.recv_from(&mut buf).await.expect("SIP recv");
+                if String::from_utf8_lossy(&buf[..n]).starts_with("SIP/2.0 200") {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("200 to the BYE");
+    }
+
+    /// Wait for the UAS's BYE and answer it with a 200.
+    async fn answer_bye(&self) {
+        tokio::time::timeout(DEADLINE, async {
+            let mut buf = vec![0u8; 65_535];
+            loop {
+                let (n, from) = self.sip.recv_from(&mut buf).await.expect("SIP recv");
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                if !text.starts_with("BYE ") {
+                    continue;
+                }
+                let echo = |name: &str| {
+                    text.lines()
+                        .filter(|l| l.to_ascii_lowercase().starts_with(name))
+                        .map(|l| format!("{l}\r\n"))
+                        .collect::<String>()
+                };
+                let ok = format!(
+                    "SIP/2.0 200 OK\r\n{}{}{}{}{}Content-Length: 0\r\n\r\n",
+                    echo("via:"),
+                    echo("from:"),
+                    echo("to:"),
+                    echo("call-id:"),
+                    echo("cseq:"),
+                );
+                self.sip
+                    .send_to(ok.as_bytes(), from)
+                    .await
+                    .expect("send 200");
+                return;
+            }
+        })
+        .await
+        .expect("BYE from the answerer");
+    }
+}
+
+/// Poll `condition` until it holds or the deadline passes.
+async fn eventually<F, Fut>(what: &str, mut condition: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    tokio::time::timeout(DEADLINE, async {
+        while !condition().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for: {what}"));
+}
+
 /// `(port, lines of the m-line's section)` for every m-line of an SDP.
 fn media_sections(sdp: &str) -> Vec<(u16, Vec<String>)> {
     let mut sections: Vec<(u16, Vec<String>)> = Vec::new();
@@ -390,4 +482,109 @@ async fn single_stream_unchanged() {
          a=rtpmap:0 PCMU/8000\n\
          a=sendonly"
     );
+}
+
+/// Which side ends the call.
+#[derive(Clone, Copy)]
+enum Ender {
+    Uac,
+    Uas,
+}
+
+/// Answer two streams, end the call from `ender`, and prove the extra stream
+/// is fully released: its sender stops, the child media session and the
+/// `stream_entries` row are gone, and every RTP port is free again.
+async fn teardown_releases_extra_streams(ender: Ender) {
+    let (server, port) = start_server().await;
+    let coordinator = server.coordinator().clone();
+    let baseline = coordinator.stream_resource_counts().await;
+    assert_eq!(baseline, (0, 0));
+    let uac = Uac::new(port, 2).await;
+    let answerer = serve(server, 2, 2);
+    let answer = uac.invite(&[Some("caller"), Some("handler")]).await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let (_server, call) = answerer.await.unwrap();
+    let ports: Vec<u16> = media_sections(&answer.body)
+        .iter()
+        .map(|(port, _)| *port)
+        .collect();
+    assert_eq!(
+        coordinator.stream_resource_counts().await,
+        (1, 2),
+        "one multi-stream dialog: the primary plus one child session"
+    );
+    let handler = call.stream_audio_sender("handler").await.expect("handler");
+
+    match ender {
+        Ender::Uac => {
+            uac.bye(&answer).await;
+            tokio::time::timeout(DEADLINE, call.wait_for_end(Some(DEADLINE)))
+                .await
+                .expect("UAS call ends")
+                .expect("UAS sees the BYE");
+        }
+        Ender::Uas => {
+            let bye = tokio::spawn({
+                let call = call.clone();
+                async move { call.hangup().await }
+            });
+            uac.answer_bye().await;
+            let _ = tokio::time::timeout(DEADLINE, bye).await;
+        }
+    }
+
+    // The stream sender stops once the call is gone.
+    let frame = || AudioFrame::new(vec![0i16; 160], 8_000, 1, 0);
+    eventually("the extra stream's sender to fail", || {
+        let handler = handler.clone();
+        async move { handler.send(frame()).await.is_err() }
+    })
+    .await;
+    // Child sessions and the stream row are released back to the baseline.
+    eventually("stream resources back to baseline", || {
+        let coordinator = coordinator.clone();
+        async move { coordinator.stream_resource_counts().await == baseline }
+    })
+    .await;
+    // Every RTP port the answer named is free again.
+    for port in ports {
+        eventually("the answered RTP port to be released", || async move {
+            UdpSocket::bind(("127.0.0.1", port)).await.is_ok()
+        })
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bye_from_caller_releases_extra_streams() {
+    teardown_releases_extra_streams(Ender::Uac).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bye_from_answerer_releases_extra_streams() {
+    teardown_releases_extra_streams(Ender::Uas).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offer_with_odd_label_value_still_parses() {
+    let (server, port) = start_server().await;
+    let uac = Uac::new(port, 1).await;
+    let answerer = tokio::spawn({
+        let mut server = server;
+        async move {
+            let incoming = tokio::time::timeout(DEADLINE, server.wait_for_incoming())
+                .await
+                .expect("INVITE arrives")
+                .expect("incoming call");
+            let label = incoming.offered_streams()[0].label.clone();
+            let call = incoming.accept().await.expect("accept");
+            (server, call, label)
+        }
+    });
+    // An RFC 4574-invalid label (embedded space, non-ASCII) must not make the
+    // offer unparseable: inbound parsing stays lenient as before.
+    let answer = uac.invite(&[Some("odd label \u{e9}")]).await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let (_server, _call, label) = answerer.await.unwrap();
+    assert_eq!(label.as_deref(), Some("odd label \u{e9}"));
 }

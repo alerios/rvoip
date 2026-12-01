@@ -12608,6 +12608,14 @@ impl UnifiedCoordinator {
         result
     }
 
+    /// `(multi-stream dialogs, media-core sessions)` currently held; used by
+    /// tests to prove that tearing down a multi-stream call releases every
+    /// extra stream.
+    #[doc(hidden)]
+    pub async fn stream_resource_counts(&self) -> (usize, usize) {
+        self.media_adapter.stream_resource_counts().await
+    }
+
     /// Send one frame on a labelled stream of a multi-stream call.
     pub(crate) async fn send_stream_audio_exact(
         &self,

@@ -1488,12 +1488,13 @@ impl MediaSessionResource {
                         .controller
                         .remove_audio_frame_callback(&self.dialog_id)
                         .await;
-                    self.controller
-                        .stop_media(&self.dialog_id)
-                        .await
-                        .map_err(|_| ManagedResourceReleaseError::new("media-stop-failed"))?;
+                    let primary_stop = self.controller.stop_media(&self.dialog_id).await;
+                    // Release the extra streams even when the primary stop
+                    // fails, so they and their `stream_entries` row never leak.
                     stop_stream_children(&self.controller, &self.stream_entries, &self.dialog_id)
                         .await;
+                    primary_stop
+                        .map_err(|_| ManagedResourceReleaseError::new("media-stop-failed"))?;
                 }
 
                 if self
@@ -4771,6 +4772,17 @@ impl MediaAdapter {
         self.stream_entries
             .insert(primary_dialog, Arc::new(entries));
         Ok(answer.to_string())
+    }
+
+    /// `(stream_entries rows, media-core sessions)`: how many multi-stream
+    /// dialogs and how many media sessions (primaries plus extra streams) are
+    /// currently held. Exposed through
+    /// [`UnifiedCoordinator::stream_resource_counts`] for teardown tests.
+    pub(crate) async fn stream_resource_counts(&self) -> (usize, usize) {
+        (
+            self.stream_entries.len(),
+            self.controller.get_all_sessions().await.len(),
+        )
     }
 
     /// Start the media-core session of one extra stream and describe it for
