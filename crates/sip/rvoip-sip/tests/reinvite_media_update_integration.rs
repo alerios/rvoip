@@ -33,6 +33,7 @@ async fn start_server() -> (StreamPeer, u16) {
 }
 
 /// What the UAC saw in a response.
+#[derive(Debug)]
 struct Reply {
     status: u16,
     body: String,
@@ -186,10 +187,14 @@ impl Uac {
             .send_to(wire.as_bytes(), self.server)
             .await
             .expect("send re-INVITE");
-        let mut reply = self.read_reply(2).await;
-        // The ACK goes to the dialog's remote target, learned from the call's
-        // initial 200 OK.
-        reply.contact = established.contact.clone();
+        let reply = self.read_reply(2).await;
+        // RFC 3261 §13.3.1.4: the 2xx to a re-INVITE carries a Contact too,
+        // and it is the same target as the initial 200's.
+        assert!(
+            reply.contact.contains("sip:"),
+            "the re-INVITE 200 has no Contact: {reply:?}"
+        );
+        assert_eq!(reply.contact, established.contact);
         reply
     }
 }
@@ -316,6 +321,19 @@ async fn late_offer_reinvite_answered_with_offer_and_ack_sdp_applied() {
     let reply = uac.reinvite(&established, None).await;
     assert_eq!(reply.status, 200, "{}", reply.body);
     assert!(reply.body.contains("m=audio"), "200 carries an offer");
+    // A fresh offer: same session id, higher version than the initial answer.
+    let origin = |sdp: &str| {
+        let line = sdp.lines().find(|l| l.starts_with("o=")).expect("o= line");
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        (fields[1].to_string(), fields[2].parse::<u64>().unwrap())
+    };
+    let (initial_id, initial_version) = origin(&established.body);
+    let (offer_id, offer_version) = origin(&reply.body);
+    assert_eq!(offer_id, initial_id, "same SDP session");
+    assert!(
+        offer_version > initial_version,
+        "a stale SDP would repeat the initial version: {initial_version} vs {offer_version}"
+    );
     assert!(
         reply.body.contains("o=") && reply.body.contains("RTP/AVP"),
         "{}",

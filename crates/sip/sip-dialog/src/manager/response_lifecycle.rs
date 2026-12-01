@@ -343,7 +343,9 @@ impl DialogManager {
                 ));
             }
             add_contact_header(&mut response, contact_uri)?;
-        } else if is_initial_invite && (200..300).contains(&status_code) {
+        } else if original_request.method() == Method::Invite && (200..300).contains(&status_code) {
+            // RFC 3261 §13.3.1.4: every INVITE 2xx, initial or re-INVITE,
+            // carries the dialog's local Contact.
             let contact_uri = match self.local_contact_uri() {
                 Some(contact_uri) => contact_uri,
                 None => self.response_fallback_contact_uri(
