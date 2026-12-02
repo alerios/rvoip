@@ -333,6 +333,8 @@ fn log_malformed_rtp_packet(
 use super::allocator::{GlobalPortAllocator, PairingStrategy, PortAllocator};
 use super::rx_hot::{RxHot, RxHotVerdict};
 use super::srtp_rx::{OwnerSrtpRx, PreviousRecv, SrtpRecvShared, SrtpRecvSlot};
+#[cfg(test)]
+use super::symmetric::RETIRED_SOURCE_TTL;
 use super::symmetric::{retire_sources, RetiredSources, SymmetricRtpDecision, SymmetricRtpLearner};
 use super::validation::{bind_media_udp_socket, PlatformSocketStrategy};
 use super::{RtpTransport, RtpTransportConfig, SymmetricRtpDiagnostics, SymmetricRtpPolicy};
@@ -1673,15 +1675,37 @@ impl UdpRtpTransport {
         Ok(())
     }
 
-    /// Set the remote RTP address
+    /// Set the remote RTP address.
+    ///
+    /// An address that names no destination, an unspecified IP (`0.0.0.0`,
+    /// the RFC 2543 hold form, or `::`) or port 0, is not a re-point: the
+    /// transport keeps its current destination and latch and retires
+    /// nothing, so a NAT'd peer is still learnable when the hold ends.
+    /// Whether to send during such a hold is the caller's (stream
+    /// direction) decision.
     pub async fn set_remote_rtp_addr(&self, addr: SocketAddr) {
-        // A genuinely new signalled address retires the sources the old peer
-        // sends from: where the call currently sends (the latched source when
-        // latching happened) and the previously signalled address. The same
+        self.repoint_remote_rtp_addr_at(addr, Instant::now());
+    }
+
+    /// [`Self::set_remote_rtp_addr`] with the re-point time given, from
+    /// which the retirement of the old peer's sources runs.
+    pub(crate) fn repoint_remote_rtp_addr_at(&self, addr: SocketAddr, now: Instant) {
+        if addr.ip().is_unspecified() || addr.port() == 0 {
+            debug!("remote RTP address names no destination (hold); destination kept");
+            return;
+        }
+        // A genuinely new signalled address retires, for
+        // `RETIRED_SOURCE_TTL`, the sources the old peer sends from: where
+        // the call currently sends (the latched source when latching
+        // happened) and the previously signalled address. The same
         // signalled address again (hold/resume, codec change) retires
         // nothing: a NAT'd peer that signals X but sends from Y keeps being
         // learnable. The newly signalled address is the live peer, so it is
         // removed from the retired set.
+        //
+        // The swap and the retirement are not one atomic step; concurrent
+        // re-points of one transport must be serialized by the caller (the
+        // session layer applies one dialog's SDP at a time).
         let previous_signalled = self.signalled_rtp_addr.swap(Some(Arc::new(addr)));
         let changed = previous_signalled.as_deref().is_some_and(|p| *p != addr);
         let mut retired = Vec::new();
@@ -1689,7 +1713,7 @@ impl UdpRtpTransport {
             retired.extend(previous_signalled.as_deref().copied());
             retired.extend(self.remote_rtp_addr.load().as_deref().copied());
         }
-        retire_sources(&self.retired_rtp_sources, &retired, addr);
+        retire_sources(&self.retired_rtp_sources, &retired, addr, now);
         self.symmetric_rtp_latched.store(false, Ordering::Release);
         self.remote_rtp_addr.store(Some(Arc::new(addr)));
         self.symmetric_rtp_generation.fetch_add(1, Ordering::AcqRel);
@@ -3844,6 +3868,88 @@ mod tests {
             Some(c.local_addr().unwrap())
         );
         assert_eq!(transport.symmetric_rtp_diagnostics().rejected_packets, 8);
+    }
+
+    /// The NAT'd peer of `same_signalled_address_does_not_retire_the_latched_source`
+    /// (signals X, sends from Y) after a re-point to M and back to X (music
+    /// on hold, a direct-media B2BUA): the re-point to M retired Y, which is
+    /// refused while its retirement lasts and learnable again after it.
+    async fn nat_peer_after_a_to_b_to_a(name: &str, away_at: Instant) -> bool {
+        let (transport, destination, mut events) = repoint_test_transport(name).await;
+        let (x, y, m) = (
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        );
+        let (x_addr, y_addr) = (x.local_addr().unwrap(), y.local_addr().unwrap());
+        transport.set_remote_rtp_addr(x_addr).await;
+        send_rtp(&y, destination, 1, 0x77).await;
+        assert!(delivered(&mut events).await, "initial latch");
+        assert_eq!(transport.remote_rtp_addr().await, Some(y_addr));
+
+        transport.repoint_remote_rtp_addr_at(m.local_addr().unwrap(), away_at);
+        transport.set_remote_rtp_addr(x_addr).await;
+        send_rtp(&y, destination, 2, 0x77).await;
+        let heard = delivered(&mut events).await;
+        assert_eq!(
+            transport.remote_rtp_addr().await,
+            Some(if heard { y_addr } else { x_addr })
+        );
+        heard
+    }
+
+    #[tokio::test]
+    async fn nat_peer_is_learned_again_after_a_to_b_to_a_once_retirement_expired() {
+        let long_ago = Instant::now()
+            .checked_sub(RETIRED_SOURCE_TTL + Duration::from_secs(1))
+            .expect("monotonic clock older than the retirement TTL");
+        assert!(nat_peer_after_a_to_b_to_a("aba-expired", long_ago).await);
+    }
+
+    #[tokio::test]
+    async fn nat_peer_is_refused_after_a_quick_a_to_b_to_a_within_retirement() {
+        assert!(!nat_peer_after_a_to_b_to_a("aba-within", Instant::now()).await);
+    }
+
+    /// RFC 2543 hold (`c=0.0.0.0`), the IPv6 form and port 0 name no
+    /// destination: they retire nothing and leave the latch alone, so the
+    /// NAT'd peer is still heard during and after the hold.
+    #[tokio::test]
+    async fn unspecified_address_hold_retires_nothing_and_keeps_the_latch() {
+        let (transport, destination, mut events) = repoint_test_transport("hold-0000").await;
+        let (x, y) = (
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        );
+        let (x_addr, y_addr) = (x.local_addr().unwrap(), y.local_addr().unwrap());
+        transport.set_remote_rtp_addr(x_addr).await;
+        send_rtp(&y, destination, 1, 0x77).await;
+        assert!(delivered(&mut events).await, "initial latch");
+
+        let holds: [SocketAddr; 3] = [
+            SocketAddr::from(([0, 0, 0, 0], x_addr.port())),
+            "[::]:4000".parse().unwrap(),
+            SocketAddr::from(([192, 0, 2, 1], 0)),
+        ];
+        let mut seq = 2;
+        for hold in holds {
+            transport.set_remote_rtp_addr(hold).await;
+            assert_eq!(
+                transport.remote_rtp_addr().await,
+                Some(y_addr),
+                "{hold} keeps the latched destination"
+            );
+            assert!(transport.retired_rtp_sources.load().is_empty(), "{hold}");
+            send_rtp(&y, destination, seq, 0x77).await;
+            assert!(delivered(&mut events).await, "heard during {hold}");
+            seq += 1;
+        }
+        // Resume to the same signalled address.
+        transport.set_remote_rtp_addr(x_addr).await;
+        send_rtp(&y, destination, seq, 0x77).await;
+        assert!(delivered(&mut events).await, "heard after resume");
+        assert_eq!(transport.remote_rtp_addr().await, Some(y_addr));
+        assert_eq!(transport.symmetric_rtp_diagnostics().rejected_packets, 0);
     }
 
     #[tokio::test]

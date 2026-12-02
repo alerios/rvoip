@@ -15,25 +15,55 @@ use tracing::debug;
 
 /// Most sources remembered as retired by SDP re-points. A handover leaves the
 /// previous peer's trailing packets for a short while, so a chain of quick
-/// re-points (A to B to C) must still refuse A; four covers that. When the
-/// set is full the oldest entry is dropped.
+/// re-points (A to B to C) must still refuse A; four distinct sources cover
+/// that. When the set is full the oldest entry is dropped.
 pub(crate) const MAX_RETIRED_SOURCES: usize = 4;
 
-/// The retired sources shared between the control plane (writer) and the
-/// receive loop (reads it when it sees a new generation), oldest first.
-pub(crate) type RetiredSources = ArcSwap<Vec<SocketAddr>>;
+/// How long a source stays retired, measured from the re-point that retired
+/// it. The retirement only has to outlive the previous peer's trailing
+/// packets: a handover BYEs the old leg once the new one is connected, which
+/// takes well under a second; five seconds leaves margin for a slow BYE.
+/// After it the source is an ordinary new source again, so a NAT'd peer that
+/// comes back (A to B to A, music on hold, a direct-media B2BUA) is heard
+/// and re-latched instead of being refused for the rest of the call.
+pub const RETIRED_SOURCE_TTL: Duration = Duration::from_secs(5);
 
-/// `set` with `retired` added (as the newest, dropping the oldest beyond
-/// [`MAX_RETIRED_SOURCES`]) and `unretired` removed: the address a
-/// re-point now names is the live peer again and must be learnable.
-pub(crate) fn retire_sources(set: &RetiredSources, retired: &[SocketAddr], unretired: SocketAddr) {
+/// One source retired by an SDP re-point, refused until `until`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RetiredSource {
+    pub(crate) address: SocketAddr,
+    pub(crate) until: Instant,
+}
+
+/// The retired sources shared between the control plane (writer) and the
+/// receive loop (reads it when it sees a new generation), oldest first, each
+/// address at most once.
+pub(crate) type RetiredSources = ArcSwap<Vec<RetiredSource>>;
+
+/// `set` with `retired` added (as the newest, retired until `now` +
+/// [`RETIRED_SOURCE_TTL`], dropping the oldest beyond
+/// [`MAX_RETIRED_SOURCES`]), `unretired` and the entries expired at `now`
+/// removed: the address a re-point now names is the live peer again and must
+/// be learnable. Each address is kept once (the previous signalled and the
+/// latched address are the same for a peer that is not NAT'd).
+pub(crate) fn retire_sources(
+    set: &RetiredSources,
+    retired: &[SocketAddr],
+    unretired: SocketAddr,
+    now: Instant,
+) {
+    let until = now + RETIRED_SOURCE_TTL;
     set.rcu(|current| {
-        let mut next: Vec<SocketAddr> = current
+        let mut next: Vec<RetiredSource> = current
             .iter()
             .copied()
-            .filter(|a| *a != unretired && !retired.contains(a))
+            .filter(|r| r.address != unretired && r.until > now && !retired.contains(&r.address))
             .collect();
-        next.extend(retired.iter().copied().filter(|a| *a != unretired));
+        for address in retired.iter().copied() {
+            if address != unretired && !next.iter().any(|r| r.address == address) {
+                next.push(RetiredSource { address, until });
+            }
+        }
         let excess = next.len().saturating_sub(MAX_RETIRED_SOURCES);
         next.drain(..excess);
         next
@@ -148,8 +178,8 @@ pub(crate) struct SymmetricRtpLearner {
     rebindings: u8,
     /// The sources signalled destination changes moved away from (see
     /// [`Self::reset_after_repoint`]), at most [`MAX_RETIRED_SOURCES`].
-    /// Packets from them are never latched.
-    retired: Vec<SocketAddr>,
+    /// Packets from them are refused until their retirement expires.
+    retired: Vec<RetiredSource>,
     /// Whether this generation already logged a retired-source drop.
     retired_drop_logged: bool,
 }
@@ -180,9 +210,10 @@ impl SymmetricRtpLearner {
     /// commonly keeps sending for a short while (a handover BYEs it only
     /// after the new peer is connected); its packets must not become the
     /// first latched source of the new generation, which would send the
-    /// call's media back to it. Sources other than `retired` are learned as
-    /// before.
-    pub(crate) fn reset_after_repoint(&mut self, retired: &[SocketAddr]) {
+    /// call's media back to it. Each retirement ends at its `until`
+    /// ([`RETIRED_SOURCE_TTL`] after the re-point); sources other than
+    /// `retired`, and retired ones after that, are learned as before.
+    pub(crate) fn reset_after_repoint(&mut self, retired: &[RetiredSource]) {
         self.reset();
         let excess = retired.len().saturating_sub(MAX_RETIRED_SOURCES);
         self.retired.extend_from_slice(&retired[excess..]);
@@ -199,7 +230,11 @@ impl SymmetricRtpLearner {
             return SymmetricRtpDecision::Accept;
         }
 
-        if self.retired.contains(&source) {
+        if self
+            .retired
+            .iter()
+            .any(|r| r.address == source && now < r.until)
+        {
             if !self.retired_drop_logged {
                 self.retired_drop_logged = true;
                 debug!("dropping RTP from a source retired by an SDP re-point");
@@ -377,14 +412,19 @@ mod tests {
         );
     }
 
+    fn retired(address: SocketAddr, until: Instant) -> RetiredSource {
+        RetiredSource { address, until }
+    }
+
     #[test]
     fn retired_source_is_never_latched_but_new_sources_are() {
         let now = Instant::now();
+        let until = now + RETIRED_SOURCE_TTL;
         let mut learner = SymmetricRtpLearner::new(SymmetricRtpPolicy::default());
         let old = addr([192, 0, 2, 10], 20_000);
         let new = addr([192, 0, 2, 11], 30_000);
         learner.observe(old, 7, 100, now);
-        learner.reset_after_repoint(&[old]);
+        learner.reset_after_repoint(&[retired(old, until)]);
         // Trailing packets from the previous peer do not latch, however many.
         for sequence in 101..110 {
             assert_eq!(
@@ -411,13 +451,33 @@ mod tests {
     }
 
     #[test]
+    fn a_retired_source_is_learnable_again_once_its_ttl_passed() {
+        let now = Instant::now();
+        let until = now + RETIRED_SOURCE_TTL;
+        let mut learner = SymmetricRtpLearner::new(SymmetricRtpPolicy::default());
+        let old = addr([192, 0, 2, 10], 20_000);
+        learner.reset_after_repoint(&[retired(old, until)]);
+        assert_eq!(
+            learner.observe(old, 7, 1, until - Duration::from_millis(1)),
+            SymmetricRtpDecision::Reject,
+            "a trailing packet within the TTL is refused"
+        );
+        assert_eq!(
+            learner.observe(old, 7, 2, until),
+            SymmetricRtpDecision::LatchInitial,
+            "after the TTL the source is an ordinary new source"
+        );
+    }
+
+    #[test]
     fn a_chain_of_repoints_still_refuses_the_first_peer() {
         let now = Instant::now();
+        let until = now + RETIRED_SOURCE_TTL;
         let mut learner = SymmetricRtpLearner::new(SymmetricRtpPolicy::default());
         let (a, b) = (addr([192, 0, 2, 10], 20_000), addr([192, 0, 2, 11], 20_000));
         let c = addr([192, 0, 2, 12], 20_000);
         // A to B to C: both earlier peers are retired.
-        learner.reset_after_repoint(&[a, b]);
+        learner.reset_after_repoint(&[retired(a, until), retired(b, until)]);
         assert_eq!(learner.observe(a, 1, 1, now), SymmetricRtpDecision::Reject);
         assert_eq!(learner.observe(b, 2, 1, now), SymmetricRtpDecision::Reject);
         assert_eq!(
@@ -426,17 +486,59 @@ mod tests {
         );
     }
 
+    fn addresses(set: &RetiredSources) -> Vec<SocketAddr> {
+        set.load().iter().map(|r| r.address).collect()
+    }
+
     #[test]
     fn retired_set_is_bounded_oldest_dropped_and_unretire_works() {
+        let now = Instant::now();
         let set = RetiredSources::from_pointee(Vec::new());
         let ports: Vec<SocketAddr> = (0..6).map(|i| addr([192, 0, 2, 1], 1000 + i)).collect();
         for p in &ports {
-            retire_sources(&set, &[*p], addr([192, 0, 2, 99], 1));
+            retire_sources(&set, &[*p], addr([192, 0, 2, 99], 1), now);
         }
-        assert_eq!(**set.load(), ports[2..].to_vec());
+        assert_eq!(addresses(&set), ports[2..].to_vec());
         // Re-pointing back to a retired address makes it learnable again.
-        retire_sources(&set, &[], ports[3]);
-        assert!(!set.load().contains(&ports[3]));
+        retire_sources(&set, &[], ports[3], now);
+        assert!(!addresses(&set).contains(&ports[3]));
         assert_eq!(set.load().len(), MAX_RETIRED_SOURCES - 1);
+    }
+
+    #[test]
+    fn retired_set_holds_each_source_once() {
+        let now = Instant::now();
+        let set = RetiredSources::from_pointee(Vec::new());
+        let live = addr([192, 0, 2, 99], 1);
+        let (a, b, c, d) = (
+            addr([192, 0, 2, 1], 1),
+            addr([192, 0, 2, 2], 1),
+            addr([192, 0, 2, 3], 1),
+            addr([192, 0, 2, 4], 1),
+        );
+        // A non-NAT'd peer: previous signalled == latched, retired twice.
+        for p in [a, b, c, d] {
+            retire_sources(&set, &[p, p], live, now);
+        }
+        assert_eq!(addresses(&set), vec![a, b, c, d], "four distinct hops kept");
+    }
+
+    #[test]
+    fn retire_stamps_the_ttl_from_the_repoint_and_prunes_expired_entries() {
+        let then = Instant::now();
+        let set = RetiredSources::from_pointee(Vec::new());
+        let live = addr([192, 0, 2, 99], 1);
+        let (a, b) = (addr([192, 0, 2, 1], 1), addr([192, 0, 2, 2], 1));
+        retire_sources(&set, &[a], live, then);
+        assert_eq!(set.load()[0].until, then + RETIRED_SOURCE_TTL);
+        let later = then + RETIRED_SOURCE_TTL;
+        retire_sources(&set, &[b], live, later);
+        assert_eq!(addresses(&set), vec![b], "the expired entry is gone");
+        // Retiring an address again restamps it.
+        retire_sources(&set, &[b], live, later + Duration::from_secs(1));
+        assert_eq!(
+            set.load()[0].until,
+            later + Duration::from_secs(1) + RETIRED_SOURCE_TTL
+        );
     }
 }
