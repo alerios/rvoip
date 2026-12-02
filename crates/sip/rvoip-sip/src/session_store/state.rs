@@ -221,6 +221,9 @@ pub struct SessionStateCold {
     /// A body-less (late-offer) re-INVITE was answered with a fresh SDP offer
     /// and the peer's SDP answer is awaited in the ACK.
     pub(crate) late_offer_reinvite_pending: bool,
+    /// Bumped each time `late_offer_reinvite_pending` is set, so the ACK
+    /// timeout armed for one late offer never abandons a later one.
+    pub(crate) late_offer_reinvite_generation: u64,
     pub redirect_response_status: Option<u16>,
     pub redirect_response_contacts: Vec<String>,
     pub early_media_sdp: Option<String>,
@@ -1122,6 +1125,7 @@ impl SessionState {
                 pending_response_status_override: None,
                 pending_stream_answers: None,
                 late_offer_reinvite_pending: false,
+                late_offer_reinvite_generation: 0,
                 redirect_response_status: None,
                 redirect_response_contacts: Vec::new(),
                 early_media_sdp: None,

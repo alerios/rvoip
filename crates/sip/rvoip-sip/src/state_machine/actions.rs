@@ -439,6 +439,30 @@ fn rollback_reinvite_with_media(session: &mut SessionState, media_adapter: &Medi
     media_adapter.discard_staged_media_negotiation_for_session(session);
 }
 
+/// The ACK of late-offer re-INVITE `generation` never arrived (64*T1):
+/// abandon its offer and keep the previous media. RFC 3261 §13.3.1.4 says
+/// the session SHOULD then be terminated; like a missing ACK to an initial
+/// 2xx, which rvoip does not end the call for either, the call is kept and
+/// the abandonment logged, so a lost ACK costs one renegotiation instead of
+/// the call. Returns whether anything was pending.
+pub(crate) fn expire_late_offer_reinvite(
+    session: &mut SessionState,
+    media_adapter: &MediaAdapter,
+    generation: u64,
+) -> bool {
+    if !session.late_offer_reinvite_pending || session.late_offer_reinvite_generation != generation
+    {
+        return false;
+    }
+    session.late_offer_reinvite_pending = false;
+    warn!(
+        "late-offer re-INVITE on session {}: no ACK within the transaction timeout (RFC 3261 13.3.1.4); offer abandoned, keeping the previous media",
+        session.session_id
+    );
+    rollback_reinvite_with_media(session, media_adapter);
+    true
+}
+
 fn initial_invite_used_delayed_offer(session: &SessionState, event: &EventType) -> bool {
     matches!(event, EventType::Dialog200OK)
         && session.role == crate::state_table::Role::UAC
@@ -1185,6 +1209,16 @@ pub(crate) enum DeferredActionEffect {
     TransferNotify(TransferNotifyEffect),
     SessionRefreshTimer(SessionRefreshTimerEffect),
     AuthRetryObservation(AuthRetryObservation),
+    LateOfferAckTimeout(LateOfferAckTimeoutEffect),
+}
+
+/// The ACK wait of one late-offer re-INVITE (RFC 3261 §13.3.1.4): when no
+/// ACK arrived after `delay` (64*T1, the transaction timeout) and the same
+/// late offer (`generation`) is still pending, it is abandoned.
+#[derive(Debug, Clone)]
+pub(crate) struct LateOfferAckTimeoutEffect {
+    pub(crate) generation: u64,
+    pub(crate) delay: std::time::Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -3107,12 +3141,19 @@ pub(crate) async fn execute_action(
                     .await?;
                 begin_reinvite_offer(session, offer)?;
                 session.late_offer_reinvite_pending = true;
+                session.late_offer_reinvite_generation =
+                    session.late_offer_reinvite_generation.wrapping_add(1);
                 info!(
                     "Action::NegotiateSDPAsUAS for session {}: late-offer re-INVITE, answering with a fresh offer",
                     session.session_id
                 );
                 guard.finish_success();
-                return Ok(ActionOutcome::default());
+                return Ok(ActionOutcome::with_deferred_effect(
+                    DeferredActionEffect::LateOfferAckTimeout(LateOfferAckTimeoutEffect {
+                        generation: session.late_offer_reinvite_generation,
+                        delay: dialog_adapter.non_invite_transaction_timeout(),
+                    }),
+                ));
             }
             // Skip negotiation when caller supplied the answer SDP ahead of
             // time via `accept_call_with_sdp`. Same reasoning as

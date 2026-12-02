@@ -20,6 +20,7 @@ use super::{actions, guards};
 const REINVITE_RETRY_COMPLETION_GRACE: Duration = Duration::from_secs(30);
 const REFER_NOTIFY_COMPLETION_GRACE: Duration = Duration::from_secs(2);
 const SESSION_REFRESH_COMPLETION_GRACE: Duration = Duration::from_secs(35);
+const LATE_OFFER_ACK_COMPLETION_GRACE: Duration = Duration::from_secs(5);
 
 /// Reserved state-table event tags for the crate-private RFC 4028 driver.
 /// Public callers can construct `MediaEvent(String)`, so every tag is also
@@ -75,6 +76,72 @@ async fn rollback_owned_session_refresh(
         .rollback(value)
         .await
         .unwrap_or_else(|_| panic!("RFC 4028 exact timer rollback failed"))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DeferredLateOfferAckResult {
+    Expired,
+    Cancelled,
+    Stale,
+}
+
+async fn rollback_owned_late_offer_ack(
+    operation: OwnedOperation,
+    value: DeferredLateOfferAckResult,
+) -> OwnedOperationCompletion<DeferredLateOfferAckResult> {
+    operation
+        .rollback(value)
+        .await
+        .unwrap_or_else(|_| panic!("late-offer ACK timer exact rollback failed"))
+}
+
+/// Wait out a late-offer re-INVITE's ACK, then abandon the offer under the
+/// exact session lane if that same late offer is still pending.
+async fn run_deferred_late_offer_ack_timeout(
+    operation: OwnedOperation,
+    state_machine: Arc<StateMachine>,
+    handle: SessionRegistryHandle,
+    effect: actions::LateOfferAckTimeoutEffect,
+) -> OwnedOperationCompletion<DeferredLateOfferAckResult> {
+    let Some(mut cancellation) = operation.cancellation() else {
+        return rollback_owned_late_offer_ack(operation, DeferredLateOfferAckResult::Cancelled)
+            .await;
+    };
+    tokio::select! {
+        _ = tokio::time::sleep(effect.delay) => {}
+        () = wait_for_owned_reinvite_retry_cancellation(&mut cancellation) => {
+            return rollback_owned_late_offer_ack(
+                operation,
+                DeferredLateOfferAckResult::Cancelled,
+            ).await;
+        }
+    }
+    let committed = match operation.commit() {
+        Ok(committed) => committed,
+        Err(failure) => {
+            return rollback_owned_late_offer_ack(
+                failure.into_operation(),
+                DeferredLateOfferAckResult::Cancelled,
+            )
+            .await;
+        }
+    };
+    let result = match state_machine
+        .expire_late_offer_reinvite_exact(&handle, effect.generation)
+        .await
+    {
+        Ok(true) => DeferredLateOfferAckResult::Expired,
+        Ok(false) => DeferredLateOfferAckResult::Stale,
+        Err(error) => {
+            debug!(
+                session_id = %handle.session_id(),
+                %error,
+                "late-offer ACK timeout found no exact session"
+            );
+            DeferredLateOfferAckResult::Stale
+        }
+    };
+    committed.complete(result)
 }
 
 async fn run_deferred_session_refresh(
@@ -2169,6 +2236,36 @@ impl StateMachine {
                         },
                     )?;
                 }
+                actions::DeferredActionEffect::LateOfferAckTimeout(effect) => {
+                    let state_machine = self
+                        .dialog_adapter
+                        .state_machine
+                        .get()
+                        .cloned()
+                        .ok_or_else(|| {
+                            crate::errors::SessionError::InternalError(
+                                "late-offer ACK timer requires initialized state-machine authority"
+                                    .to_string(),
+                            )
+                        })?;
+                    let authority = Arc::clone(self.store.authority());
+                    let operation_key = handle.key().clone();
+                    let retained_handle = handle.clone();
+                    let hard_timeout = effect.delay.saturating_add(LATE_OFFER_ACK_COMPLETION_GRACE);
+                    authority.spawn_owned_exact(
+                        &operation_key,
+                        SessionOperationKind::Signaling,
+                        hard_timeout,
+                        move |operation| {
+                            run_deferred_late_offer_ack_timeout(
+                                operation,
+                                state_machine,
+                                retained_handle,
+                                effect,
+                            )
+                        },
+                    )?;
+                }
                 actions::DeferredActionEffect::ReinviteRetry(effect) => {
                     let store = Arc::clone(&self.store);
                     let media_adapter = Arc::clone(&self.media_adapter);
@@ -3032,6 +3129,24 @@ impl StateMachine {
     /// executes the reserved YAML row; a delayed task or transaction from an
     /// earlier lifetime cannot address a replacement session with the same
     /// public identifier.
+    /// Abandon late-offer re-INVITE `generation` when its ACK never came
+    /// (see [`actions::expire_late_offer_reinvite`]). `Ok(false)`: the ACK
+    /// arrived or a later late offer replaced it.
+    pub(crate) async fn expire_late_offer_reinvite_exact(
+        &self,
+        handle: &SessionRegistryHandle,
+        generation: u64,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+        let _state_machine_lane = self.acquire_state_machine_lane_exact(handle).await?;
+        let snapshot = self.store.get_session_snapshot_exact(handle)?;
+        let mut session = snapshot.state().clone();
+        if !actions::expire_late_offer_reinvite(&mut session, &self.media_adapter, generation) {
+            return Ok(false);
+        }
+        commit_lane_state(&self.store, session)?;
+        Ok(true)
+    }
+
     pub(crate) async fn process_session_refresh_exact(
         &self,
         handle: &SessionRegistryHandle,
