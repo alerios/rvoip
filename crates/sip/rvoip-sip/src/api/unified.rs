@@ -12616,27 +12616,26 @@ impl UnifiedCoordinator {
         self.media_adapter.stream_resource_counts().await
     }
 
-    /// Send one frame on a labelled stream of a multi-stream call.
-    pub(crate) async fn send_stream_audio_exact(
+    /// Send one frame on a stream of a multi-stream call, resolved by
+    /// [`Self::stream_dialog_exact`].
+    pub(crate) async fn send_stream_audio(
         &self,
-        handle: &SessionRegistryHandle,
-        label: &str,
+        stream: &rvoip_media_core::DialogId,
         frame: AudioFrame,
     ) -> Result<()> {
         self.media_adapter
-            .send_stream_audio_frame_exact(handle, label, frame)
+            .send_stream_audio_frame(stream, frame)
             .await
     }
 
-    /// Whether the call answered a stream under `label`.
-    pub(crate) fn has_stream_label_exact(
+    /// The media-core session of the stream the call answered under
+    /// `label`, if any.
+    pub(crate) fn stream_dialog_exact(
         &self,
         handle: &SessionRegistryHandle,
         label: &str,
-    ) -> bool {
-        self.media_adapter
-            .stream_dialog_exact(handle, label)
-            .is_some()
+    ) -> Option<rvoip_media_core::DialogId> {
+        self.media_adapter.stream_dialog_exact(handle, label)
     }
 
     /// Hang up or cancel a call.

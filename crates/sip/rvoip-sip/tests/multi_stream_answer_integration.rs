@@ -60,8 +60,13 @@ impl Uac {
     }
 
     fn offer(&self, labels: &[Option<&str>]) -> String {
-        let mut sdp = String::from(
-            "v=0\r\no=uac 1 1 IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n",
+        self.offer_version(labels, 1)
+    }
+
+    /// An SDP naming one RTP socket per label, with origin version `version`.
+    fn offer_version(&self, labels: &[Option<&str>], version: u32) -> String {
+        let mut sdp = format!(
+            "v=0\r\no=uac 1 {version} IN IP4 127.0.0.1\r\ns=-\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n",
         );
         for (socket, label) in self.rtp.iter().zip(labels) {
             sdp.push_str(&format!(
@@ -223,6 +228,105 @@ impl Uac {
         })
         .await
         .expect("BYE from the answerer");
+    }
+}
+
+impl Uac {
+    /// Send re-INVITE `cseq` (with `sdp`, or none for a late offer) inside
+    /// the dialog `answer` established; its final response. The response is
+    /// ACKed, with `ack_sdp` when it is a 2xx.
+    async fn reinvite(
+        &self,
+        answer: &Answer,
+        cseq: u32,
+        sdp: Option<&str>,
+        ack_sdp: Option<&str>,
+    ) -> Answer {
+        let sip_port = self.sip.local_addr().unwrap().port();
+        let contact = answer
+            .contact
+            .trim_matches(|c| c == '<' || c == '>')
+            .to_string();
+        let branch = format!("z9hG4bK-multi-re{cseq}");
+        let with_body = |body: Option<&str>| match body {
+            Some(sdp) => format!(
+                "Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
+                sdp.len()
+            ),
+            None => "Content-Length: 0\r\n\r\n".to_string(),
+        };
+        let wire = format!(
+            "INVITE {contact} SIP/2.0\r\n\
+             Via: SIP/2.0/UDP 127.0.0.1:{sip_port};branch={branch};rport\r\n\
+             From: <sip:uac@127.0.0.1>;tag=uactag\r\n\
+             To: {to}\r\n\
+             Call-ID: multi-stream-test\r\n\
+             CSeq: {cseq} INVITE\r\n\
+             Max-Forwards: 70\r\n\
+             Contact: <sip:uac@127.0.0.1:{sip_port}>\r\n\
+             {body}",
+            to = answer.to,
+            body = with_body(sdp),
+        );
+        self.sip
+            .send_to(wire.as_bytes(), self.server)
+            .await
+            .expect("send re-INVITE");
+        let reply = tokio::time::timeout(DEADLINE, async {
+            let mut buf = vec![0u8; 65_535];
+            loop {
+                let (n, _) = self.sip.recv_from(&mut buf).await.expect("SIP recv");
+                let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                let status: u16 = text
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let header = |name: &str| {
+                    text.lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with(name))
+                        .map(|l| l[name.len()..].trim().to_string())
+                        .unwrap_or_default()
+                };
+                if !text.starts_with("SIP/2.0")
+                    || status < 200
+                    || !header("cseq:").starts_with(&format!("{cseq} "))
+                {
+                    continue;
+                }
+                return Answer {
+                    status,
+                    to: header("to:"),
+                    contact: header("contact:"),
+                    body: text.split("\r\n\r\n").nth(1).unwrap_or("").to_string(),
+                };
+            }
+        })
+        .await
+        .expect("final response to the re-INVITE");
+        // A 2xx ACK is a new transaction; a non-2xx ACK reuses the branch.
+        let (ack_branch, ack_body) = if reply.status < 300 {
+            (format!("{branch}-ack"), ack_sdp)
+        } else {
+            (branch, None)
+        };
+        let ack = format!(
+            "ACK {contact} SIP/2.0\r\n\
+             Via: SIP/2.0/UDP 127.0.0.1:{sip_port};branch={ack_branch};rport\r\n\
+             From: <sip:uac@127.0.0.1>;tag=uactag\r\n\
+             To: {to}\r\n\
+             Call-ID: multi-stream-test\r\n\
+             CSeq: {cseq} ACK\r\n\
+             Max-Forwards: 70\r\n\
+             {body}",
+            to = reply.to,
+            body = with_body(ack_body),
+        );
+        self.sip
+            .send_to(ack.as_bytes(), self.server)
+            .await
+            .expect("send ACK");
+        reply
     }
 }
 
@@ -587,4 +691,88 @@ async fn offer_with_odd_label_value_still_parses() {
     assert_eq!(answer.status, 200, "{}", answer.body);
     let (_server, _call, label) = answerer.await.unwrap();
     assert_eq!(label.as_deref(), Some("odd label \u{e9}"));
+}
+
+/// `(origin version, [(port, label, direction)])` of a multi-stream SDP.
+fn streams_of(sdp: &str) -> (u64, Vec<(u16, Option<String>, Option<String>)>) {
+    let version = sdp
+        .lines()
+        .find_map(|l| l.strip_prefix("o="))
+        .and_then(|o| o.split_whitespace().nth(2))
+        .and_then(|v| v.parse().ok())
+        .expect("o= version");
+    let streams = media_sections(sdp)
+        .into_iter()
+        .map(|(port, lines)| {
+            let label = lines
+                .iter()
+                .find_map(|l| l.strip_prefix("a=label:"))
+                .map(str::to_string);
+            let direction = lines
+                .iter()
+                .map(|l| l.trim_start_matches("a="))
+                .find(|l| ["sendonly", "recvonly", "sendrecv", "inactive"].contains(l))
+                .map(str::to_string);
+            (port, label, direction)
+        })
+        .collect();
+    (version, streams)
+}
+
+/// A two-stream (`caller`, `handler`) dialog: the UAC, the 200 and the call.
+async fn two_stream_call() -> (Uac, Answer, StreamPeer, SessionHandle) {
+    let (server, port) = start_server().await;
+    let uac = Uac::new(port, 2).await;
+    let answerer = serve(server, 2, 2);
+    let answer = uac.invite(&[Some("caller"), Some("handler")]).await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    let (server, call) = answerer.await.unwrap();
+    (uac, answer, server, call)
+}
+
+/// The re-INVITE's SDP keeps both streams: two m-lines, the handler stream
+/// on its original port, label and direction, the caller stream labelled,
+/// and a higher origin version (RFC 3264 6 and 8).
+fn assert_keeps_both_streams(initial: &Answer, reinvite: &Answer) {
+    let (initial_version, initial_streams) = streams_of(&initial.body);
+    let (version, streams) = streams_of(&reinvite.body);
+    assert_eq!(streams.len(), 2, "{}", reinvite.body);
+    assert!(version > initial_version, "{}", reinvite.body);
+    assert_eq!(streams[0].1.as_deref(), Some("caller"), "{}", reinvite.body);
+    assert_ne!(streams[0].0, 0);
+    assert_eq!(streams[1], initial_streams[1], "{}", reinvite.body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_offer_reinvite_reoffers_every_stream() {
+    let (uac, answer, _server, call) = two_stream_call().await;
+    let ack_answer = uac.offer_version(&[Some("caller"), Some("handler")], 2);
+    let reply = uac.reinvite(&answer, 2, None, Some(&ack_answer)).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_keeps_both_streams(&answer, &reply);
+
+    // The extra stream still carries its audio after the renegotiation.
+    let handler = call.stream_audio_sender("handler").await.expect("handler");
+    let feeder = tokio::spawn(feed_tone(handler, 800.0, 40));
+    receive_pcm(&uac.rtp[1], 10).await;
+    feeder.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offer_reinvite_is_answered_on_every_stream() {
+    let (uac, answer, _server, _call) = two_stream_call().await;
+    let offer = uac.offer_version(&[Some("caller"), Some("handler")], 2);
+    let reply = uac.reinvite(&answer, 2, Some(&offer), None).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_keeps_both_streams(&answer, &reply);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reoffer_dropping_a_stream_is_refused() {
+    let (uac, answer, _server, call) = two_stream_call().await;
+    // A one-m-line re-offer removes the handler stream (RFC 3264 8).
+    let offer = uac.offer_version(&[Some("caller")], 2);
+    let reply = uac.reinvite(&answer, 2, Some(&offer), None).await;
+    assert_eq!(reply.status, 488, "{}", reply.body);
+    assert!(call.stream_audio_sender("handler").await.is_ok());
 }

@@ -1365,22 +1365,26 @@ impl SessionHandle {
     /// ```
     pub async fn stream_audio_sender(&self, label: &str) -> Result<AudioSender> {
         let lifecycle_handle = self.exact_lifecycle_handle()?;
-        if !self
+        // Resolved once here: the send pump does no per-frame lookup.
+        let Some(dialog) = self
             .coordinator
-            .has_stream_label_exact(&lifecycle_handle, label)
-        {
+            .stream_dialog_exact(&lifecycle_handle, label)
+        else {
             return Err(SessionError::InvalidInput(format!(
                 "call {} has no stream labelled `{label}`",
                 self.call_id
             )));
-        }
+        };
         let cancellation = self.media_cancellation(&lifecycle_handle)?;
         Ok(spawn_audio_send_pump(
             self.coordinator.clone(),
             self.call_id.clone(),
             lifecycle_handle,
             cancellation,
-            AudioSendTarget::Stream(label.to_string()),
+            AudioSendTarget::Stream {
+                label: label.to_string(),
+                dialog,
+            },
         ))
     }
 
@@ -2018,8 +2022,12 @@ fn normalize_uri_for_match(uri: &str) -> String {
 enum AudioSendTarget {
     /// The call's primary stream ([`SessionHandle::audio`]).
     Call,
-    /// One labelled extra stream ([`SessionHandle::stream_audio_sender`]).
-    Stream(String),
+    /// One labelled extra stream ([`SessionHandle::stream_audio_sender`]),
+    /// with its media-core session resolved when the sender was created.
+    Stream {
+        label: String,
+        dialog: rvoip_media_core::DialogId,
+    },
 }
 
 /// Spawns the task that drains an [`AudioSender`] queue into the media layer.
@@ -2075,8 +2083,8 @@ fn spawn_audio_send_pump(
                 result = async {
                     match &target {
                         AudioSendTarget::Call => coordinator.send_audio_exact(&send_handle, frame).await,
-                        AudioSendTarget::Stream(label) => {
-                            coordinator.send_stream_audio_exact(&send_handle, label, frame).await
+                        AudioSendTarget::Stream { dialog, .. } => {
+                            coordinator.send_stream_audio(dialog, frame).await
                         }
                     }
                 } => {
@@ -2087,7 +2095,7 @@ fn spawn_audio_send_pump(
                     if let Err(error) = result {
                         let what = match &target {
                             AudioSendTarget::Call => "the call".to_string(),
-                            AudioSendTarget::Stream(label) => format!("stream `{label}`"),
+                            AudioSendTarget::Stream { label, .. } => format!("stream `{label}`"),
                         };
                         tracing::warn!(
                             call_id = %call_id,

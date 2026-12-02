@@ -3553,6 +3553,42 @@ impl StateMachine {
                         events_published: vec![],
                     });
                 }
+                // A multi-stream dialog answers a re-offer on every m-line;
+                // one that drops or disables a stream cannot be answered
+                // that way, so it is refused and the media kept (RFC 3264
+                // 8 forbids removing m-lines; 488 is the RFC 3261 14.2
+                // answer to an unacceptable re-offer).
+                if let Some(offer) = sdp.as_deref() {
+                    if self.media_adapter.is_multi_stream(&session)
+                        && !session.local_sdp.as_deref().is_some_and(|stored| {
+                            crate::adapters::media_adapter::reoffer_keeps_streams(stored, offer)
+                        })
+                    {
+                        info!(
+                            "re-offer on multi-stream session {} does not keep every stream; 488",
+                            session.session_id
+                        );
+                        let terminal = actions::send_exact_inbound_final_response(
+                            &session.session_id,
+                            inbound_response_input.as_mut(),
+                            &self.dialog_adapter,
+                            488,
+                            None,
+                            None,
+                        )
+                        .await?;
+                        if let Some(error) = terminal.terminal_error {
+                            return Err(error);
+                        }
+                        return Ok(ProcessEventResult {
+                            old_state,
+                            next_state: None,
+                            transition: None,
+                            actions_executed: vec![],
+                            events_published: vec![],
+                        });
+                    }
+                }
                 // Stash the peer's new SDP offer so NegotiateSDPAsUAS
                 // picks it up when it fires later in this transition.
                 // Force renegotiation — the peer's offer supersedes any

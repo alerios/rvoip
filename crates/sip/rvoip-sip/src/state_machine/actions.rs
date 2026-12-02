@@ -3136,9 +3136,18 @@ pub(crate) async fn execute_action(
                 && session.pending_offer_answer.is_none()
             {
                 let direction = session.local_media_direction;
-                let offer = media_adapter
+                // A multi-stream dialog re-offers every m-line it has
+                // (RFC 3264 8), not just the primary.
+                let streams = media_adapter
+                    .is_multi_stream(session)
+                    .then(|| session.local_sdp.clone())
+                    .flatten();
+                let mut offer = media_adapter
                     .generate_local_sdp_offer_lane_owned(session, direction)
                     .await?;
+                if let Some(stored) = streams {
+                    offer = crate::adapters::media_adapter::keep_extra_streams(&stored, &offer)?;
+                }
                 begin_reinvite_offer(session, offer)?;
                 session.late_offer_reinvite_pending = true;
                 session.late_offer_reinvite_generation =
@@ -3164,9 +3173,22 @@ pub(crate) async fn execute_action(
                     session.session_id
                 );
             } else if let Some(remote_sdp) = session.remote_sdp.clone() {
+                // A re-offer on a multi-stream dialog is answered on every
+                // m-line (RFC 3264 6); the executor already refused (488) a
+                // re-offer that does not keep them.
+                let streams = (session.pending_stream_answers.is_none()
+                    && media_adapter.is_multi_stream(session))
+                .then(|| session.local_sdp.clone())
+                .flatten();
                 let (local_sdp, config) = media_adapter
                     .negotiate_sdp_as_uas_lane_owned(session, &remote_sdp)
                     .await?;
+                let local_sdp = match streams {
+                    Some(stored) => {
+                        crate::adapters::media_adapter::keep_extra_streams(&stored, &local_sdp)?
+                    }
+                    None => local_sdp,
+                };
 
                 // Convert to session_store NegotiatedConfig
                 let session_config = crate::session_store::state::NegotiatedConfig {

@@ -1076,6 +1076,77 @@ fn label_and_direct(
     media
 }
 
+/// The primary stream of a multi-stream SDP: its first audio m-line, which
+/// `extend_answer_for_streams` answers with the negotiated primary.
+fn primary_audio_index(sdp: &SdpSession) -> Option<usize> {
+    sdp.media_descriptions
+        .iter()
+        .position(|media| media.media.eq_ignore_ascii_case("audio"))
+}
+
+fn is_label(attribute: &ParsedAttribute) -> bool {
+    matches!(attribute, ParsedAttribute::Value(key, _) if key.eq_ignore_ascii_case("label"))
+}
+
+/// Whether a re-offer on a multi-stream dialog whose committed local SDP is
+/// `stored` can be answered keeping every stream: the same m-lines in the
+/// same order (RFC 3264 8 forbids removing one) and no answered extra
+/// stream disabled (port 0), which this layer cannot stop mid-call.
+pub(crate) fn reoffer_keeps_streams(stored: &str, offer: &str) -> bool {
+    let (Ok(stored), Ok(offer)) = (SdpSession::from_str(stored), SdpSession::from_str(offer))
+    else {
+        return false;
+    };
+    let primary = primary_audio_index(&stored);
+    stored.media_descriptions.len() == offer.media_descriptions.len()
+        && primary.is_some()
+        && primary == primary_audio_index(&offer)
+        && stored
+            .media_descriptions
+            .iter()
+            .zip(&offer.media_descriptions)
+            .enumerate()
+            .all(|(index, (ours, theirs))| {
+                ours.media.eq_ignore_ascii_case(&theirs.media)
+                    && (Some(index) == primary || ours.port == 0 || theirs.port != 0)
+            })
+}
+
+/// Widen `fresh`, a one-m-line offer or answer for the primary stream, to
+/// every m-line of the multi-stream dialog's committed local SDP `stored`
+/// (RFC 3264 6 and 8: a re-offer or answer keeps every m-line). The origin
+/// (with its bumped version), the session-level connection and direction
+/// and the primary m-line come from `fresh`; the primary keeps its label;
+/// every other m-line is kept unchanged (same port, label and direction).
+pub(crate) fn keep_extra_streams(stored: &str, fresh: &str) -> Result<String> {
+    let mut merged = SdpSession::from_str(stored)
+        .map_err(|_| bounded_sdp_failure("stored-streams", "syntax"))?;
+    let fresh =
+        SdpSession::from_str(fresh).map_err(|_| bounded_sdp_failure("answer-build", "syntax"))?;
+    let primary_index = primary_audio_index(&merged)
+        .ok_or_else(|| bounded_sdp_failure("stored-streams", "no-audio"))?;
+    let mut primary = fresh
+        .media_descriptions
+        .first()
+        .cloned()
+        .ok_or_else(|| bounded_sdp_failure("answer-build", "no-media"))?;
+    if !primary.generic_attributes.iter().any(is_label) {
+        let label = merged.media_descriptions[primary_index]
+            .generic_attributes
+            .iter()
+            .find(|attribute| is_label(attribute))
+            .cloned();
+        primary.generic_attributes.extend(label);
+    }
+    merged.media_descriptions[primary_index] = primary;
+    merged.origin = fresh.origin;
+    if fresh.connection_info.is_some() {
+        merged.connection_info = fresh.connection_info;
+    }
+    merged.direction = fresh.direction;
+    Ok(merged.to_string())
+}
+
 /// The port-0 answer to an offered m-line (RFC 3264 6): media type and
 /// protocol echoed, one format kept so validators accept the line.
 fn rejected_media(
@@ -4774,6 +4845,15 @@ impl MediaAdapter {
         Ok(answer.to_string())
     }
 
+    /// Whether `session` was answered with several streams
+    /// (`accept_streams`); `false` for every ordinary call.
+    pub(crate) fn is_multi_stream(&self, session: &SessionState) -> bool {
+        session
+            .media_session_id
+            .as_ref()
+            .is_some_and(|primary| self.stream_entries.contains_key(primary))
+    }
+
     /// `(stream_entries rows, media-core sessions)`: how many multi-stream
     /// dialogs and how many media sessions (primaries plus extra streams) are
     /// currently held. Exposed through
@@ -4882,24 +4962,21 @@ impl MediaAdapter {
             .map(|entry| entry.dialog_id.clone())
     }
 
-    /// Send one frame on the labelled stream of a multi-stream call.
-    pub(crate) async fn send_stream_audio_frame_exact(
+    /// Send one frame on one stream of a multi-stream call, `stream` being
+    /// the media-core session [`Self::stream_dialog_exact`] resolved once
+    /// when the sender was created. The child session id is derived from the
+    /// generation-qualified primary, so it never names a later call's
+    /// stream; after teardown the send fails and the sender stops.
+    pub(crate) async fn send_stream_audio_frame(
         &self,
-        handle: &SessionRegistryHandle,
-        label: &str,
+        stream: &DialogId,
         audio_frame: AudioFrame,
     ) -> Result<()> {
-        let target = self.stream_dialog_exact(handle, label).ok_or_else(|| {
-            SessionError::SessionNotFound(format!(
-                "No stream `{label}` on session {}",
-                handle.session_id().0
-            ))
-        })?;
         self.audio_send_frames_total.fetch_add(1, Ordering::Relaxed);
         self.audio_send_samples_total
             .fetch_add(audio_frame.samples.len() as u64, Ordering::Relaxed);
         self.controller
-            .encode_and_send_audio(&target, audio_frame)
+            .encode_and_send_audio(stream, audio_frame)
             .await
             .map_err(|error| {
                 SessionError::MediaError(format!("Failed to send audio frame via RTP: {error}"))
