@@ -19,7 +19,8 @@ before; every other answered stream is a plain RTP/AVP PCMU or PCMA media-core
 session of its own, owned by the dialog and released with it (the dialog keeps
 its single media session, and `rtp_sessions` is not re-keyed). Receiving on the
 extra streams is not supported, and a later re-INVITE renegotiates the primary
-stream only. Calls accepted with `accept()` take the unchanged single-stream
+stream only: its SDP keeps every m-line, and the extra streams keep their port,
+label, direction and remote address (see the re-INVITE entry). Calls accepted with `accept()` take the unchanged single-stream
 path.
 
 This entry's file name needs the pull request number prefix
