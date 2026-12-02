@@ -693,8 +693,11 @@ async fn offer_with_odd_label_value_still_parses() {
     assert_eq!(label.as_deref(), Some("odd label \u{e9}"));
 }
 
-/// `(origin version, [(port, label, direction)])` of a multi-stream SDP.
-fn streams_of(sdp: &str) -> (u64, Vec<(u16, Option<String>, Option<String>)>) {
+/// One m-line of an SDP: `(port, a=label, direction attribute)`.
+type Stream = (u16, Option<String>, Option<String>);
+
+/// `(origin version, streams)` of a multi-stream SDP.
+fn streams_of(sdp: &str) -> (u64, Vec<Stream>) {
     let version = sdp
         .lines()
         .find_map(|l| l.strip_prefix("o="))
