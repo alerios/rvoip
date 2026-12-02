@@ -20,7 +20,6 @@
 //!
 //! [`MediaExecutorConfig::hot_state`]: crate::executor::MediaExecutorConfig::hot_state
 
-use arc_swap::ArcSwap;
 use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -236,6 +235,7 @@ pub(crate) fn lane_rx_entries() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arc_swap::ArcSwap;
     use std::time::Duration;
 
     fn addr(port: u16) -> SocketAddr {
